@@ -8,6 +8,7 @@ import { campaignCronJobSpec } from '../services/campaignEvents.js';
 import { sessionMedia } from '../utils/CallSessions.js';
 import { constructWhatsappMessageFromTemplate } from '../graphql/campaigns/helpers.js';
 import { buildDirectMessageTasks } from '../utils/messagingChannels.js';
+import { voiceLinkCustomerNumber, voiceLinkTaskData } from '../utils/voiceLinkDial.js';
 
 export const campaignRoutes = Router();
 
@@ -132,6 +133,69 @@ campaignRoutes.post('/', authMiddleware, async (req, res) => {
                     runtime: config.runtime,
                     campaignId: campaign._id,
                 }));
+                break;
+            }
+            case 'VoiceLink': {
+                if (!channel.config?.didNumber || !channel.config?.clientId) {
+                    await campaign.deleteOne();
+                    campaign = null;
+                    return res.status(400).json({ success: false, message: 'VoiceLink channel is missing a mapped DID' });
+                }
+                for (const leadId of leadIds) {
+                    const lead = await Lead.findById(leadId);
+                    if (!lead) {
+                        await campaign.deleteOne();
+                        campaign = null;
+                        return res.status(404).json({ success: false, message: 'Lead not found' });
+                    }
+                    const completePhoneNumber = lead.contactDetails?.phone?.find((entry) => entry.isPrimary) ?? lead.contactDetails?.phone?.[0];
+                    const customerNumber = voiceLinkCustomerNumber(completePhoneNumber);
+                    if (!customerNumber) {
+                        await campaign.deleteOne();
+                        campaign = null;
+                        return res.status(400).json({ success: false, message: `VoiceLink needs a 10-digit India number for leadId: ${leadId}` });
+                    }
+                    const agentDetails = await AgentModel.findOne({ channels: channelId });
+                    let lastConversation = await Conversation.findOne({ lead: leadId, channel: channelId, business });
+                    if (!lastConversation) {
+                        lastConversation = await Conversation.create({
+                            lead: leadId,
+                            channel: channelId,
+                            agent: agentDetails?._id,
+                            business,
+                            externalConversationId: customerNumber,
+                        });
+                    }
+                    const callSession = await CallSession.create({
+                        lead: leadId,
+                        agent: agentDetails?._id,
+                        conversation: lastConversation?._id,
+                        campaign: campaign._id,
+                        business,
+                        channel: channel._id,
+                        direction: 'outbound-dial',
+                        statusTimeline: { scheduledAt: runAt },
+                        callDetails: {
+                            session: sessionMedia({
+                                channelName: 'VoiceLink',
+                                channelConfig: channel.config,
+                                agent: agentDetails,
+                            }),
+                        },
+                    });
+                    tasks.push({
+                        lead: leadId,
+                        type: 'webhook',
+                        data: voiceLinkTaskData({
+                            channel,
+                            callSessionId: callSession._id,
+                            customerNumber,
+                            businessId: business,
+                            campaignId: campaign._id,
+                        }),
+                        references: { type: 'CallSession', id: callSession?._id },
+                    });
+                }
                 break;
             }
             case 'Exotel': {

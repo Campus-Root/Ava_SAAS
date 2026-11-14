@@ -16,6 +16,7 @@ import { CallSession } from '@avakado.ai/schemas';
 import { campaignCronJobSpec } from "../../services/campaignEvents.js";
 import { constructWhatsappMessageFromTemplate } from "./helpers.js";
 import { sessionMedia } from "../../utils/CallSessions.js";
+import { voiceLinkCustomerNumber, voiceLinkTaskData } from "../../utils/voiceLinkDial.js";
 import { buildDirectMessageTasks, validateDirectMessageCampaign } from "../../utils/messagingChannels.js";
 export const campaignResolvers = {
     Query: {
@@ -149,6 +150,25 @@ export const campaignResolvers = {
                     leadErrors.push(...checked.leadErrors);
                     break;
                 }
+                case "VoiceLink": {
+                    if (!channel.config?.didNumber || !channel.config?.clientId) throw new GraphQLError("VoiceLink channel is missing a mapped DID");
+                    const agentDetails = await AgentModel.findOne({ channels: channelId });
+                    if (!agentDetails) throw new GraphQLError("agentDetails is required");
+                    const model = agentDetails?.modelConfig?.model;
+                    const voice = agentDetails?.responseConfig?.audio?.output?.voice || agentDetails?.responseConfig?.realtimeOutputConfig?.voice;
+                    if (!model || !voice) throw new GraphQLError("model, voice are required in modelConfig.model or responseConfig.audio.output.voice or responseConfig.realtimeOutputConfig.voice of agentDetails");
+                    for (const leadId of leadIds) {
+                        const lead = await Lead.findById(leadId);
+                        if (!lead) {
+                            leadErrors.push({ leadId, error: "Lead not found" });
+                            continue;
+                        }
+                        const phone = lead.contactDetails?.phone;
+                        const completePhoneNumber = phone?.find(entry => entry.isPrimary) ?? phone?.[0];
+                        if (!voiceLinkCustomerNumber(completePhoneNumber)) leadErrors.push({ leadId, error: "VoiceLink needs a 10-digit India number" });
+                    }
+                    break;
+                }
                 case "Exotel": {
                     const { exophone, appId } = channel.config;
                     const { accountSid } = channel.apiAuthenticator.credentials;
@@ -271,6 +291,57 @@ export const campaignResolvers = {
                     } catch (error) {
                         await newCampaign.deleteOne();
                         throw new GraphQLError(error.message);
+                    }
+                    break;
+                }
+                case "VoiceLink": {
+                    for (const leadId of leadIds) {
+                        const lead = await Lead.findById(leadId);
+                        if (!lead) {
+                            await newCampaign.deleteOne();
+                            throw new GraphQLError("Lead not found");
+                        }
+                        const phone = lead.contactDetails?.phone;
+                        const completePhoneNumber = phone?.find(entry => entry.isPrimary) ?? phone?.[0];
+                        const customerNumber = voiceLinkCustomerNumber(completePhoneNumber);
+                        if (!customerNumber) {
+                            await newCampaign.deleteOne();
+                            throw new GraphQLError("VoiceLink needs a 10-digit India number for leadId: " + leadId, { extensions: { code: "BAD_REQUEST" } });
+                        }
+                        const agentDetails = await AgentModel.findOne({ channels: channelId });
+                        let lastConversation = await Conversation.findOne({ lead: leadId, channel: channelId, business: context.user.business });
+                        if (!lastConversation) {
+                            lastConversation = await Conversation.create({ lead: leadId, channel: channelId, agent: agentDetails?._id, business: context.user.business, externalConversationId: customerNumber });
+                        }
+                        const callSession = await CallSession.create({
+                            lead: leadId,
+                            agent: agentDetails?._id,
+                            conversation: lastConversation?._id,
+                            campaign: newCampaign._id,
+                            business: context.user.business,
+                            channel: channel._id,
+                            direction: "outbound-dial",
+                            statusTimeline: { scheduledAt: scheduledAt },
+                            callDetails: {
+                                session: sessionMedia({
+                                    channelName: "VoiceLink",
+                                    channelConfig: channel.config,
+                                    agent: agentDetails,
+                                }),
+                            },
+                        });
+                        tasks.push({
+                            lead: leadId,
+                            type: "webhook",
+                            data: voiceLinkTaskData({
+                                channel,
+                                callSessionId: callSession._id,
+                                customerNumber,
+                                businessId: context.user.business,
+                                campaignId: newCampaign._id,
+                            }),
+                            references: { type: "CallSession", id: callSession?._id },
+                        });
                     }
                     break;
                 }

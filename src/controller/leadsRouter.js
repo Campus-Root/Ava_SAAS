@@ -6,6 +6,7 @@ import { AgentModel, CallSession, Channel, Conversation, Lead, Message, Provider
 import { sendKafkaMessage } from '../utils/kafka.js';
 import { documentTypes } from '../utils/graphqlTools.js';
 import { normalizePhoneNumber } from '../utils/setup.js';
+import { placeVoiceLinkCall, voiceLinkCustomerNumber, voiceLinkDialBody } from '../utils/voiceLinkDial.js';
 import { uploadFileToWhatsApp } from '../utils/whatsapp-app-bootstrap.js';
 import { sessionMedia } from '../utils/CallSessions.js';
 import { constructWhatsappMessageFromTemplate } from '../graphql/campaigns/helpers.js';
@@ -229,6 +230,49 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
             });
             if (!sent.ok) return res.status(sent.status).json({ success: false, message: sent.message });
             return res.status(200).json({ success: true, message: 'Lead contacted successfully', data: sent.messageDoc });
+        }
+
+        if (providerName === 'VoiceLink') {
+            const phone = primaryEntry(lead.contactDetails?.phone);
+            const customerNumber = voiceLinkCustomerNumber(phone);
+            if (!customerNumber) return res.status(400).json({ success: false, message: 'VoiceLink needs a 10-digit India number. The country code is sent separately.' });
+            if (!channel.config?.didNumber || !channel.config?.clientId) {
+                return res.status(400).json({ success: false, message: 'VoiceLink channel is missing a mapped DID' });
+            }
+            const agentDetails = await AgentModel.findOne({ channels: channelId });
+            let lastConversation = await Conversation.findOne({ lead: id, channel: channelId, business });
+            if (!lastConversation) {
+                lastConversation = await Conversation.create({
+                    lead: id,
+                    channel: channelId,
+                    agent: agentDetails?._id,
+                    business,
+                    externalConversationId: customerNumber,
+                });
+            }
+            const result = await CallSession.create({
+                lead: id,
+                agent: agentDetails?._id,
+                conversation: lastConversation._id,
+                business,
+                channel: channel._id,
+                direction: 'outbound-dial',
+                statusTimeline: { initiatedAt: new Date() },
+                callDetails: {
+                    session: sessionMedia({
+                        channelName: providerName,
+                        channelConfig: channel.config,
+                        agent: agentDetails,
+                    }),
+                },
+            });
+            await placeVoiceLinkCall(voiceLinkDialBody({
+                channel,
+                callSessionId: result._id,
+                customerNumber,
+                businessId: business,
+            }));
+            return res.status(200).json({ success: true, message: 'Call initiated successfully', data: result });
         }
 
         if (providerName === 'Exotel') {

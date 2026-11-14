@@ -24,6 +24,7 @@ import axios from "axios";
 import mongoose from "mongoose";
 import { CallSession } from '@avakado.ai/schemas';
 import { sessionMedia } from "../../utils/CallSessions.js";
+import { placeVoiceLinkCall, voiceLinkCustomerNumber, voiceLinkDialBody } from "../../utils/voiceLinkDial.js";
 import { contactDirectMessage } from "../../utils/messagingChannels.js";
 import { constructWhatsappMessageFromTemplate } from "../campaigns/helpers.js";
 
@@ -339,6 +340,45 @@ export const leadResolvers = {
           });
           if (!sent.ok) throw new GraphQLError(sent.message, { extensions: { code: sent.status === 404 ? "NOT_FOUND" : "BAD_REQUEST" } });
           result = sent.messageDoc;
+          break;
+        }
+        case "VoiceLink": {
+          const phone = lead.contactDetails?.phone;
+          const completePhoneNumber = phone?.find(entry => entry.isPrimary) ?? phone?.[0];
+          const customerNumber = voiceLinkCustomerNumber(completePhoneNumber);
+          if (!customerNumber) throw new GraphQLError("VoiceLink needs a 10-digit India number. The country code is sent separately.", { extensions: { code: "BAD_REQUEST" } });
+          if (!channel.config?.didNumber || !channel.config?.clientId) {
+            throw new GraphQLError("VoiceLink channel is missing a mapped DID", { extensions: { code: "BAD_REQUEST" } });
+          }
+          let lastConversation = await Conversation.findOne({ lead: id, channel: channelId, business: context.user.business });
+          const agentDetails = await AgentModel.findOne({ channels: channelId });
+          if (!lastConversation) lastConversation = await Conversation.create({ lead: id, channel: channelId, agent: agentDetails?._id, business: context.user.business, externalConversationId: customerNumber });
+          result = await CallSession.create({
+            lead: id,
+            agent: agentDetails?._id,
+            conversation: lastConversation?._id,
+            business: context.user.business,
+            channel: channel._id,
+            direction: "outbound-dial",
+            statusTimeline: { initiatedAt: new Date() },
+            callDetails: {
+              session: sessionMedia({
+                channelName: "VoiceLink",
+                channelConfig: channel.config,
+                agent: agentDetails,
+              }),
+            },
+          });
+          try {
+            await placeVoiceLinkCall(voiceLinkDialBody({
+              channel,
+              callSessionId: result._id,
+              customerNumber,
+              businessId: context.user.business,
+            }));
+          } catch (error) {
+            throw new GraphQLError(error.message || "VoiceLink call failed", { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+          }
           break;
         }
         case "Exotel": {

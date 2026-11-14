@@ -56,9 +56,12 @@ export const channelResolvers = {
             if (!provider) throw new GraphQLError('Provider not found', { extensions: { code: 'INVALID_INPUT' } });
             const serviceProvider = PROVIDER_MAP[provider.name];
             if (!serviceProvider) throw new GraphQLError('ServiceProvider not found', { extensions: { code: 'INVALID_INPUT' } });
-            const channel = await Channel.create({ name, business: context.user.business, apiAuthenticator: apiAuthenticatorDoc._id, provider: provider._id, status: "enabled", systemPrompt, isPublic, UIElements, type })
+            const channel = await Channel.create({ name, business: context.user.business, apiAuthenticator: apiAuthenticatorDoc._id, provider: provider._id, runtime, status: "enabled", systemPrompt, isPublic, UIElements, type })
             const { success, config: restConfigurations, error, externalId = "" } = await serviceProvider.setupChannel({ apiAuthenticator: apiAuthenticatorDoc, providerName: provider.name, channelId: channel._id, config, runtime });
-            if (!success) throw new GraphQLError('Failed to setup channel', { extensions: { code: 'INVALID_INPUT', error } });
+            if (!success) {
+                await Channel.findByIdAndDelete(channel._id);
+                throw new GraphQLError(error?.message || "Failed to setup channel", { extensions: { code: error?.code || "INVALID_INPUT", error } });
+            }
             channel.config = { ...config, ...restConfigurations };
             channel.externalId = externalId;
             await channel.save();

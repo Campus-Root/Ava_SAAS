@@ -6,12 +6,38 @@ import { Conversation } from '@avakado.ai/schemas';
 import { AgentModel } from '@avakado.ai/schemas';
 import { Channel, negotiateCall } from '@avakado.ai/schemas';
 
+function voiceLinkMediaPlan(provider) {
+    const name = String(provider || "openai").trim().toLowerCase();
+    const channel = { encoding: "g711_alaw", rate: 8000 };
+    if (name === "gemini" || name === "google") {
+        return {
+            channel,
+            provider: {
+                name: "gemini",
+                input: { encoding: "pcm16", rate: 16000 },
+                output: { encoding: "pcm16", rate: 24000 },
+            },
+            uplink: "g711_alaw:8000->pcm16:16000",
+            downlink: "pcm16:24000->g711_alaw:8000",
+        };
+    }
+    return {
+        channel,
+        provider: { name: "openai", input: { ...channel }, output: { ...channel } },
+        uplink: "identity",
+        downlink: "identity",
+    };
+}
+
 export function sessionMedia({ channelName, channelConfig, agent }) {
-    const media = negotiateCall({
-        channelName,
-        channelConfig,
-        provider: agent?.modelConfig?.provider,
-    });
+    const provider = agent?.modelConfig?.provider;
+    let media;
+    try {
+        media = negotiateCall({ channelName, channelConfig, provider });
+    } catch (error) {
+        if (String(channelName || "").replace(/[\s_-]+/g, "").toLowerCase() !== "voicelink") throw error;
+        media = voiceLinkMediaPlan(provider);
+    }
     return {
         model: agent?.modelConfig?.model,
         sampleRate: media.channel.rate,
@@ -110,6 +136,100 @@ export const buildUrlWithParams = (baseUrl, params) => {
     ).toString();
     return paramsString ? `${baseUrl}?${paramsString}` : baseUrl;
 };
+
+function firstValue(source, keys) {
+    if (!source || typeof source !== "object") return null;
+    for (const key of keys) {
+        const value = source[key];
+        if (value != null && value !== "") return value;
+    }
+    return null;
+}
+
+export async function getCallSessionForVoiceLinkInbound({ channelId, from, to, callId, raw }) {
+    let channel = channelId ? await Channel.findById(channelId).populate("provider") : null;
+    if (!channel && to) {
+        const digits = String(to).replace(/\D/g, "");
+        channel = await Channel.findOne({
+            $or: [
+                { "config.didNumber": to },
+                { "config.didNumber": digits },
+                { externalId: to },
+                { externalId: digits },
+            ],
+        }).populate("provider");
+    }
+    if (!channel) return null;
+    const agent = await AgentModel.findOne({ channels: channel._id });
+    if (!agent) return null;
+    const businessId = channel.business;
+    const caller = normalizePhoneNumber(from)?.number ?? from;
+    const callAt = new Date();
+    let lead = caller
+        ? await Lead.findOneAndUpdate(
+            { business: businessId, "contactDetails.phone.handle": caller },
+            applyContactWindow({ $set: { lastInteractedAt: callAt } }, "call", "phone", callAt),
+            { new: true },
+        )
+        : null;
+    if (!lead && caller) {
+        lead = await Lead.create({
+            business: businessId,
+            contactDetails: {
+                phone: {
+                    platform: "VoiceLink",
+                    handle: caller,
+                    label: "personal",
+                    isPrimary: true,
+                    metadata: normalizePhoneNumber(from) ?? {},
+                    call: contactWindowValue("call", "phone", callAt),
+                },
+            },
+            source: "VoiceLink-incoming",
+            status: "new",
+            data: {},
+            lastInteractedAt: callAt,
+        });
+    }
+    let conversation = null;
+    if (lead) {
+        conversation = await Conversation.findOneAndUpdate(
+            { business: businessId, channel: channel._id, lead: lead._id },
+            { $set: { status: "open" } },
+            { new: true },
+        );
+        if (!conversation) {
+            conversation = await Conversation.create({
+                business: businessId,
+                channel: channel._id,
+                agent: agent._id,
+                externalConversationId: caller,
+                lead: lead._id,
+                status: "open",
+            });
+        }
+    }
+    return CallSession.create({
+        lead: lead?._id,
+        agent: agent._id,
+        conversation: conversation?._id,
+        business: businessId,
+        channel: channel._id,
+        externalCallSessionId: callId || undefined,
+        direction: "incoming",
+        statusTimeline: { initiatedAt: callAt, ringingAt: callAt },
+        callDetails: {
+            session: sessionMedia({
+                channelName: "VoiceLink",
+                channelConfig: channel.config,
+                agent,
+            }),
+        },
+        sequenceOfEvents: [raw || { channelId, from, to, callId }],
+    });
+}
+
+export { firstValue };
 
 export function exotelMediaStreamUrl({ callSessionId, model, sampleRate, host = 'phone.avakado.ai' } = {}) {
     return buildUrlWithParams(`wss://${host}/media-stream`, {

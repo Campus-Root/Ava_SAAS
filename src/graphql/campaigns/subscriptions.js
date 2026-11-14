@@ -7,6 +7,7 @@ import { normalizePhoneNumber } from '../../utils/setup.js';
 import { campaignCronJobSpec } from '../../services/campaignEvents.js';
 import { constructWhatsappMessageFromTemplate } from './helpers.js';
 import { sessionMedia } from '../../utils/CallSessions.js';
+import { voiceLinkCustomerNumber, voiceLinkTaskData } from '../../utils/voiceLinkDial.js';
 import { buildDirectMessageTasks, validateDirectMessageCampaign } from '../../utils/messagingChannels.js';
 import { assertUser } from '../progress/auth.js';
 import { errorText, feed, progressSnapshot } from '../progress/events.js';
@@ -51,7 +52,7 @@ async function validateExotelLead(leadId) {
 
 function assertProviderReady(channel, config, mode) {
   const providerName = channel.provider?.name;
-  const known = ['Whatsapp', 'Telegram', 'Instagram', 'Exotel'];
+  const known = ['Whatsapp', 'Telegram', 'Instagram', 'Exotel', 'VoiceLink'];
   if (!providerName || !known.includes(providerName)) {
     if (mode === 'create') throw channelError('Cannot service campaign for this channel', 'Invalid_Channel');
     throw channelError('Invalid channel provider', 'INVALID_CHANNEL_PROVIDER');
@@ -66,6 +67,9 @@ function assertProviderReady(channel, config, mode) {
   }
   if (providerName === 'Telegram' || providerName === 'Instagram') {
     if (!config.runtime?.text || !String(config.runtime.text).trim()) throw channelError('runtime.text is required');
+  }
+  if (providerName === 'VoiceLink') {
+    if (!channel.config?.didNumber || !channel.config?.clientId) throw channelError('VoiceLink channel is missing a mapped DID');
   }
   if (providerName === 'Exotel') {
     const { exophone, appId } = channel.config || {};
@@ -94,7 +98,7 @@ export async function* validateCampaignStream(_, { channelId, leadIds, config = 
     if (!channel) throw channelError('Channel not found', 'NOT_FOUND');
     const providerName = assertProviderReady(channel, config, 'validate');
 
-    if (providerName === 'Exotel') {
+    if (providerName === 'Exotel' || providerName === 'VoiceLink') {
       const agentDetails = await AgentModel.findOne({ channels: channelId });
       if (!agentDetails) throw channelError('agentDetails is required');
       const model = agentDetails?.modelConfig?.model;
@@ -117,6 +121,11 @@ export async function* validateCampaignStream(_, { channelId, leadIds, config = 
         });
         if (checked.fatal) throw channelError(checked.fatal);
         leadError = checked.leadErrors[0]?.error || null;
+      } else if (providerName === 'VoiceLink') {
+        const lead = await Lead.findById(leadId);
+        const phone = lead?.contactDetails?.phone;
+        const completePhoneNumber = phone?.find((entry) => entry.isPrimary) ?? phone?.[0];
+        leadError = !lead ? 'Lead not found' : (voiceLinkCustomerNumber(completePhoneNumber) ? null : 'VoiceLink needs a 10-digit India number');
       } else {
         leadError = await validateExotelLead(leadId);
       }
@@ -234,6 +243,55 @@ async function whatsappTask({ leadId, channel, channelId, config, user, business
       authId: channel.apiAuthenticator,
     },
     references: { type: 'Message', id: message?._id },
+  };
+}
+
+async function voiceLinkTask({ leadId, channel, channelId, businessId, scheduledAt, campaignId }) {
+  const lead = await Lead.findById(leadId);
+  if (!lead) throw channelError('Lead not found', 'NOT_FOUND');
+  const phone = lead.contactDetails?.phone;
+  const completePhoneNumber = phone?.find((entry) => entry.isPrimary) ?? phone?.[0];
+  const customerNumber = voiceLinkCustomerNumber(completePhoneNumber);
+  if (!customerNumber) throw channelError(`VoiceLink needs a 10-digit India number for leadId: ${leadId}`, 'BAD_REQUEST');
+  const agentDetails = await AgentModel.findOne({ channels: channelId });
+  let lastConversation = await Conversation.findOne({ lead: leadId, channel: channelId, business: businessId });
+  if (!lastConversation) {
+    lastConversation = await Conversation.create({
+      lead: leadId,
+      channel: channelId,
+      agent: agentDetails?._id,
+      business: businessId,
+      externalConversationId: customerNumber,
+    });
+  }
+  const callSession = await CallSession.create({
+    lead: leadId,
+    agent: agentDetails?._id,
+    conversation: lastConversation?._id,
+    campaign: campaignId,
+    business: businessId,
+    channel: channel._id,
+    direction: 'outbound-dial',
+    statusTimeline: { scheduledAt },
+    callDetails: {
+      session: sessionMedia({
+        channelName: 'VoiceLink',
+        channelConfig: channel.config,
+        agent: agentDetails,
+      }),
+    },
+  });
+  return {
+    lead: leadId,
+    type: 'webhook',
+    data: voiceLinkTaskData({
+      channel,
+      callSessionId: callSession._id,
+      customerNumber,
+      businessId,
+      campaignId,
+    }),
+    references: { type: 'CallSession', id: callSession?._id },
   };
 }
 
@@ -374,6 +432,15 @@ export async function* createCampaignStream(_, { name, channelId, leadIds, confi
           } catch (error) {
             throw channelError(error.message);
           }
+        } else if (providerName === 'VoiceLink') {
+          tasks.push(await voiceLinkTask({
+            leadId,
+            channel,
+            channelId,
+            businessId: user.business,
+            scheduledAt: when,
+            campaignId: campaign._id,
+          }));
         } else {
           tasks.push(await exotelTask({
             leadId,

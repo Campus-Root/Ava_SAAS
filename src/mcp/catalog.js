@@ -159,7 +159,7 @@ export const AVAKADO_TOOLS = [
     {
         name: 'contact_lead',
         title: 'avakado.leads.contact',
-        description: 'Send a WhatsApp, Telegram, or Instagram message, or start an Exotel call, to a lead. File uploads stay on the REST route as multipart form data; this tool sends JSON messages.',
+        description: 'Send a WhatsApp, Telegram, or Instagram message, or start an Exotel or VoiceLink call, to a lead. File uploads stay on the REST route as multipart form data; this tool sends JSON messages.',
         method: 'POST',
         path: '/lead/contact',
         category: 'Platform',
@@ -337,7 +337,7 @@ export const AVAKADO_TOOLS = [
     {
         name: 'create_campaign',
         title: 'avakado.campaigns.create',
-        description: 'Schedule a campaign on a WhatsApp, Telegram, Instagram, or Exotel channel. WhatsApp requires config.runtime.templateName and languageCode. The campaign is saved on the signed-in business.',
+        description: 'Schedule a campaign on a WhatsApp, Telegram, Instagram, Exotel, or VoiceLink channel. WhatsApp requires config.runtime.templateName and languageCode. The campaign is saved on the signed-in business.',
         method: 'POST',
         path: '/campaign',
         category: 'Platform',
