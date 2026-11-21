@@ -6,19 +6,14 @@ import { getSelectFields } from '../../utils/graphqlTools.js';
 import { GraphQLError } from "graphql";
 import axios from "axios";
 import {
-    applyGatewayBilling, checkoutOrder, checkoutSubscription, razorpayPlanId, supersedeCurrent,
-    cancelSubscription as cancelSubscriptionService,
-    downgradeSubscription as downgradeSubscriptionService,
-    pauseSubscription as pauseSubscriptionService,
-    resumeSubscription as resumeSubscriptionService,
-    upgradeSubscription as upgradeSubscriptionService,
+    applyGatewayBilling, checkoutOrder, checkoutSubscription, razorpayPlanId, setActiveSubscription, supersedeCurrent,
 } from "../../services/subscriptionService.js";
 import { Business } from "@avakado.ai/schemas";
 import { RazorPayService } from "../../services/razorPayService.js";
 import { canClaimFreeTrial, freeTrialGrant, freeTrialResetJob, topupAllowed, buildTopupPaymentDoc } from "../../services/billingRules.js";
 
 
-import { PAID_PLAN_TYPES } from "../../services/creditsCycle.js";
+import { CHANGEABLE_STATUSES, PAID_PLAN_TYPES, periodEndResetJob, planChangeApplyAt, planChangeKind } from "../../services/creditsCycle.js";
 
 const compactInput = (input = {}) => {
     const update = {};
@@ -218,20 +213,152 @@ export const paymentResolvers = {
 
             return { payment, checkout: checkoutOrder(rzpOrder, plan.amount.value, plan.amount.currency) };
         },
-        async upgradeSubscription(_, { targetPlanCode }, context) {
-            return upgradeSubscriptionService({ targetPlanCode, user: context.user });
+        async upgradeSubscription(_, { targetPlanCode }, context, info) {
+            const requestedFields = graphqlFields(info, {}, { processArguments: false });
+            const { populateFields } = getSelectFields(requestedFields.subscription || {});
+            const subscription = await Subscription.findOne({ business: context.user.business, status: { $in: [...CHANGEABLE_STATUSES] } }).populate("plan");
+            if (!subscription) throw new GraphQLError("No active subscription to change", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!subscription.plan) throw new GraphQLError("Current plan not found", { extensions: { code: "BAD_USER_INPUT" } });
+            const target = await Plan.findOne({ code: targetPlanCode, public: true, status: "active" });
+            if (!target) throw new GraphQLError("Plan not found", { extensions: { code: "NOT_FOUND" } });
+            if (!PAID_PLAN_TYPES.has(target.type)) throw new GraphQLError("Target plan cannot be used for this change", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!razorpayPlanId(target)) throw new GraphQLError("Target plan is missing a Razorpay plan id", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!subscription.gatewaySubscriptionId) throw new GraphQLError("Subscription is not linked to Razorpay", { extensions: { code: "BAD_USER_INPUT" } });
+            if (planChangeKind(subscription.plan, target) !== "upgrade") throw new GraphQLError("Target plan is not an upgrade. Use downgrade instead.", { extensions: { code: "BAD_USER_INPUT" } });
+            const business = await Business.findById(context.user.business).select("credits.balance");
+            const apply = planChangeApplyAt({ balance: business?.credits?.balance, periodEnd: subscription.billing?.periodEnd });
+            const previousStatus = subscription.status;
+            subscription.pendingChange = { type: "upgrade", targetPlan: target._id, targetPlanCode: target.code, applyAt: apply === "now" ? new Date() : (subscription.billing?.periodEnd || null), orderId: `paid:${subscription.billing?.paidCount ?? 0}` };
+            await subscription.save();
+            let rzpSub;
+            try {
+                rzpSub = await RazorPayService.updateSubscription(subscription.gatewaySubscriptionId, { plan_id: razorpayPlanId(target), schedule_change_at: apply });
+            } catch (error) {
+                console.error(error);
+                subscription.set("pendingChange", undefined);
+                subscription.status = previousStatus;
+                await subscription.save();
+                const razorpayMessage = error?.error?.description || error?.message || "Failed to upgrade subscription";
+                throw new GraphQLError(razorpayMessage, { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+            }
+            applyGatewayBilling(subscription, rzpSub);
+            await subscription.save();
+            if (populateFields?.plan) await Plan.populate(subscription, { path: "plan", select: populateFields.plan });
+            if (populateFields?.pendingChange) await Subscription.populate(subscription, { path: "pendingChange.targetPlan", select: populateFields.pendingChange });
+            return { subscription, checkout: checkoutSubscription(rzpSub, subscription.amount) };
         },
-        async downgradeSubscription(_, { targetPlanCode }, context) {
-            return downgradeSubscriptionService({ targetPlanCode, user: context.user });
+        async downgradeSubscription(_, { targetPlanCode }, context, info) {
+            const requestedFields = graphqlFields(info, {}, { processArguments: false });
+            const { populateFields } = getSelectFields(requestedFields.subscription || {});
+            const subscription = await Subscription.findOne({ business: context.user.business, status: { $in: [...CHANGEABLE_STATUSES] } }).populate("plan");
+            if (!subscription) throw new GraphQLError("No active subscription to change", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!subscription.plan) throw new GraphQLError("Current plan not found", { extensions: { code: "BAD_USER_INPUT" } });
+            const target = await Plan.findOne({ code: targetPlanCode, public: true, status: "active" });
+            if (!target) throw new GraphQLError("Plan not found", { extensions: { code: "NOT_FOUND" } });
+            if (!PAID_PLAN_TYPES.has(target.type)) throw new GraphQLError("Target plan cannot be used for this change", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!razorpayPlanId(target)) throw new GraphQLError("Target plan is missing a Razorpay plan id", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!subscription.gatewaySubscriptionId) throw new GraphQLError("Subscription is not linked to Razorpay", { extensions: { code: "BAD_USER_INPUT" } });
+            if (planChangeKind(subscription.plan, target) !== "downgrade") throw new GraphQLError("Target plan is not a downgrade. Use upgrade instead.", { extensions: { code: "BAD_USER_INPUT" } });
+            const business = await Business.findById(context.user.business).select("credits.balance");
+            const apply = planChangeApplyAt({ balance: business?.credits?.balance, periodEnd: subscription.billing?.periodEnd });
+            const previousStatus = subscription.status;
+            subscription.pendingChange = { type: "downgrade", targetPlan: target._id, targetPlanCode: target.code, applyAt: apply === "now" ? new Date() : (subscription.billing?.periodEnd || null), orderId: `paid:${subscription.billing?.paidCount ?? 0}` };
+            if (apply !== "now") subscription.status = "pending_downgrade";
+            await subscription.save();
+            let rzpSub;
+            try {
+                rzpSub = await RazorPayService.updateSubscription(subscription.gatewaySubscriptionId, { plan_id: razorpayPlanId(target), schedule_change_at: apply });
+            } catch (error) {
+                console.error(error);
+                subscription.set("pendingChange", undefined);
+                subscription.status = previousStatus;
+                await subscription.save();
+                const razorpayMessage = error?.error?.description || error?.message || "Failed to downgrade subscription";
+                throw new GraphQLError(razorpayMessage, { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+            }
+            applyGatewayBilling(subscription, rzpSub);
+            await subscription.save();
+            if (populateFields?.plan) await Plan.populate(subscription, { path: "plan", select: populateFields.plan });
+            if (populateFields?.pendingChange) await Subscription.populate(subscription, { path: "pendingChange.targetPlan", select: populateFields.pendingChange });
+            return { subscription, checkout: checkoutSubscription(rzpSub, subscription.amount) };
         },
-        async cancelSubscription(_, __, context) {
-            return cancelSubscriptionService({ user: context.user });
+        async cancelSubscription(_, __, context, info) {
+            const requestedFields = graphqlFields(info, {}, { processArguments: false });
+            const { populateFields } = getSelectFields(requestedFields.subscription || {});
+            const subscription = await Subscription.findOne({ business: context.user.business, status: { $in: ["active", "authenticated", "pending_downgrade", "paused", "halted"] } });
+            if (!subscription) throw new GraphQLError("No cancellable subscription found", { extensions: { code: "BAD_USER_INPUT" } });
+            let rzpSub;
+            try {
+                if (subscription.gateway === "razorpay" && subscription.gatewaySubscriptionId) {
+                    rzpSub = await RazorPayService.cancelSubscription(subscription.gatewaySubscriptionId);
+                    applyGatewayBilling(subscription, rzpSub);
+                }
+                subscription.cancelAtPeriodEnd = true;
+                subscription.status = "cancel_at_period_end";
+                subscription.cancelledAt = new Date();
+                subscription.cancelReason = "Cancelled by user";
+                subscription.pendingChange = { type: "cancel", applyAt: subscription.billing?.periodEnd || null };
+                await subscription.save();
+            } catch (error) {
+                console.error(error);
+                const razorpayMessage = error?.error?.description || error?.message || "Failed to cancel subscription";
+                throw new GraphQLError(razorpayMessage, { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+            }
+            try {
+                const job = periodEndResetJob(subscription);
+                if (job.runAt) await scheduleResetCredits(job);
+            } catch (error) {
+                console.error("Period-end reset cron was skipped", error?.response?.status || error.message);
+            }
+            if (populateFields?.plan) await Plan.populate(subscription, { path: "plan", select: populateFields.plan });
+            if (populateFields?.pendingChange) await Subscription.populate(subscription, { path: "pendingChange.targetPlan", select: populateFields.pendingChange });
+            return { subscription, checkout: checkoutSubscription(rzpSub, subscription.amount) };
         },
-        async pauseSubscription(_, __, context) {
-            return pauseSubscriptionService({ user: context.user });
+        async pauseSubscription(_, __, context, info) {
+            const requestedFields = graphqlFields(info, {}, { processArguments: false });
+            const { populateFields } = getSelectFields(requestedFields.subscription || {});
+            const subscription = await Subscription.findOne({ business: context.user.business, status: { $in: ["active", "authenticated", "pending_downgrade"] } }).populate("plan");
+            if (!subscription) throw new GraphQLError("No active subscription to pause", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!subscription.gatewaySubscriptionId) throw new GraphQLError("Subscription is not linked to Razorpay", { extensions: { code: "BAD_USER_INPUT" } });
+            let rzpSub;
+            try {
+                rzpSub = await RazorPayService.pauseSubscription(subscription.gatewaySubscriptionId);
+                subscription.status = "paused";
+                applyGatewayBilling(subscription, rzpSub);
+                await subscription.save();
+                await Business.findByIdAndUpdate(context.user.business, { $set: { "credits.active": false, "credits.lastUpdated": new Date() } });
+            } catch (error) {
+                console.error(error);
+                const razorpayMessage = error?.error?.description || error?.message || "Failed to pause subscription";
+                throw new GraphQLError(razorpayMessage, { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+            }
+            if (populateFields?.plan) await Plan.populate(subscription, { path: "plan", select: populateFields.plan });
+            if (populateFields?.pendingChange) await Subscription.populate(subscription, { path: "pendingChange.targetPlan", select: populateFields.pendingChange });
+            return { subscription, checkout: checkoutSubscription(rzpSub, subscription.amount) };
         },
-        async resumeSubscription(_, __, context) {
-            return resumeSubscriptionService({ user: context.user });
+        async resumeSubscription(_, __, context, info) {
+            const requestedFields = graphqlFields(info, {}, { processArguments: false });
+            const { populateFields } = getSelectFields(requestedFields.subscription || {});
+            const subscription = await Subscription.findOne({ business: context.user.business, status: { $in: ["paused", "cancel_at_period_end", "halted"] } }).populate("plan");
+            if (!subscription) throw new GraphQLError("No paused or cancelling subscription to resume", { extensions: { code: "BAD_USER_INPUT" } });
+            if (subscription.status === "cancel_at_period_end") throw new GraphQLError("A period-end cancellation cannot be undone on Razorpay. Start a new subscription after this period ends.", { extensions: { code: "BAD_USER_INPUT" } });
+            if (!subscription.gatewaySubscriptionId) throw new GraphQLError("Subscription is not linked to Razorpay", { extensions: { code: "BAD_USER_INPUT" } });
+            let rzpSub;
+            try {
+                rzpSub = await RazorPayService.resumeSubscription(subscription.gatewaySubscriptionId);
+                subscription.status = "active";
+                subscription.cancelAtPeriodEnd = false;
+                applyGatewayBilling(subscription, rzpSub);
+                await subscription.save();
+                await setActiveSubscription(context.user.business, subscription, subscription.plan, { planActive: true });
+            } catch (error) {
+                console.error(error);
+                const razorpayMessage = error?.error?.description || error?.message || "Failed to resume subscription";
+                throw new GraphQLError(razorpayMessage, { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+            }
+            if (populateFields?.plan) await Plan.populate(subscription, { path: "plan", select: populateFields.plan });
+            if (populateFields?.pendingChange) await Subscription.populate(subscription, { path: "pendingChange.targetPlan", select: populateFields.pendingChange });
+            return { subscription, checkout: checkoutSubscription(rzpSub, subscription.amount) };
         },
     }
 };

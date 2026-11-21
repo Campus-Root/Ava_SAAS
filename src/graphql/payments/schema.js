@@ -164,10 +164,10 @@ type Mutation {
     startFreeTrail: BusinessCredits @requireScope(scope: "subscription:billing") @requireBusinessAccess
     startSubscription(planId: ID!): SubscriptionCheckoutPayload @requireScope(scope: "subscription:billing") @requireBusinessAccess
     upgradeSubscription(targetPlanCode: String!): SubscriptionCheckoutPayload @requireScope(scope: "subscription:upgrade") @requireBusinessAccess
-    downgradeSubscription(targetPlanCode: String!): Subscription @requireScope(scope: "subscription:downgrade") @requireBusinessAccess
-    cancelSubscription: Subscription @requireScope(scope: "subscription:cancel") @requireBusinessAccess
-    pauseSubscription: Subscription @requireScope(scope: "subscription:billing") @requireBusinessAccess
-    resumeSubscription: Subscription @requireScope(scope: "subscription:billing") @requireBusinessAccess
+    downgradeSubscription(targetPlanCode: String!): SubscriptionCheckoutPayload @requireScope(scope: "subscription:downgrade") @requireBusinessAccess
+    cancelSubscription: SubscriptionCheckoutPayload @requireScope(scope: "subscription:cancel") @requireBusinessAccess
+    pauseSubscription: SubscriptionCheckoutPayload @requireScope(scope: "subscription:billing") @requireBusinessAccess
+    resumeSubscription: SubscriptionCheckoutPayload @requireScope(scope: "subscription:billing") @requireBusinessAccess
     purchaseTopup(planId: ID!): PaymentCheckoutPayload @requireScope(scope: "subscription:billing") @requireBusinessAccess
 }
 `;
