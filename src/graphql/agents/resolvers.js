@@ -136,7 +136,7 @@ export const agentResolvers = {
             let { personalInfo, runtime, modelConfig, modality, responseConfig, speechConfig, actions = [], channels = [], isPublic, isFeatured } = agent;
             const [foundChannels, foundActions] = await Promise.all([
                 Promise.all(channels.map(id => Channel.findOne({ _id: id, business: context.user.business }, "_id"))),
-                Promise.all(actions.map(id => Action.findOne({ _id: id, business: context.user.business }, "_id")))            ]);
+                Promise.all(actions.map(id => Action.findOne({ _id: id, business: context.user.business }, "_id")))]);
             if (foundChannels.length !== channels.length) throw new GraphQLError("Channel not found", { extensions: { code: "CHANNEL_NOT_FOUND" } });
             if (foundActions.length !== actions.length) throw new GraphQLError("Action not found", { extensions: { code: "ACTION_NOT_FOUND" } });
             const newAgent = await AgentModel.create({ personalInfo, runtime, modelConfig, modality, responseConfig, speechConfig, channels, actions, business: context.user.business, createdBy: context.user._id, isPublic, isFeatured })
@@ -183,7 +183,13 @@ export const agentResolvers = {
         },
         startDemo: async (_, { input }, context) => {
             let { leadName, leadEmail, leadPhone, leadDepartment, leadSource, organizationId, organizationName, organizationIndustry, kind } = input;
-            const newDemo = await DemonstrationModel.create({ lead: { name: leadName, email: leadEmail, phone: leadPhone, department: leadDepartment, source: leadSource }, organization: { id: organizationId, name: organizationName, industry: organizationIndustry }, kind })
+            let newDemo;
+            try {
+                newDemo = await DemonstrationModel.create({ lead: { name: leadName, email: leadEmail, phone: leadPhone, department: leadDepartment, source: leadSource }, organization: { id: organizationId, name: organizationName, industry: organizationIndustry }, kind })
+            } catch (error) {
+                console.error("Demo creation error:", error.message);
+                throw new GraphQLError("Failed to create demo", { extensions: { code: "DEMO_CREATION_FAILED" } });
+            }
             return newDemo;
         },
         endDemo: async (_, { _id, transcripts, miscellaneous }, context) => {
