@@ -6,16 +6,22 @@ export function voiceLinkCustomerNumber(phone) {
     return normalized.nationalNumber;
 }
 
-export function voiceLinkDialBody({ channel, callSessionId, customerNumber, businessId, campaignId }) {
+export function voiceLinkDialBody({ channel, callSessionId, customerNumber, businessId, campaignId, model }) {
     const provider = PROVIDER_MAP.VoiceLink;
-    const custom = { callSession: String(callSessionId) };
+    const sessionId = callSessionId != null ? String(callSessionId) : null;
+    const custom = {
+        callSessionId: sessionId,
+        callSession: sessionId,
+        callType: "outbound",
+    };
     if (businessId) custom.business = String(businessId);
     if (campaignId) custom.campaign = String(campaignId);
     return {
         did_number: channel.config?.didNumber,
         customer_number: customerNumber,
         country_code: "91",
-        websocket_url: provider.mediaUrl({ channelId: channel._id, callSessionId }),
+        // Per-call URL carries callSessionId so /media-stream reuses the campaign CallSession (same idea as Exotel).
+        websocket_url: provider.mediaUrl({ channelId: channel._id, callSessionId: sessionId, model }),
         webhook_url: provider.webhookUrl,
         custom_parameters: JSON.stringify(custom),
     };

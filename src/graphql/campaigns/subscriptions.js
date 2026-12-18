@@ -290,6 +290,7 @@ async function voiceLinkTask({ leadId, channel, channelId, businessId, scheduled
       customerNumber,
       businessId,
       campaignId,
+      model: callSession.callDetails?.session?.model,
     }),
     references: { type: 'CallSession', id: callSession?._id },
   };

@@ -339,6 +339,7 @@ export const campaignResolvers = {
                                 customerNumber,
                                 businessId: context.user.business,
                                 campaignId: newCampaign._id,
+                                model: callSession.callDetails?.session?.model,
                             }),
                             references: { type: "CallSession", id: callSession?._id },
                         });

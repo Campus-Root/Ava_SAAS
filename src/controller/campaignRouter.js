@@ -192,6 +192,7 @@ campaignRoutes.post('/', authMiddleware, async (req, res) => {
                             customerNumber,
                             businessId: business,
                             campaignId: campaign._id,
+                            model: callSession.callDetails?.session?.model,
                         }),
                         references: { type: 'CallSession', id: callSession?._id },
                     });

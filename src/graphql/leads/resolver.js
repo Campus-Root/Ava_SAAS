@@ -375,6 +375,7 @@ export const leadResolvers = {
               callSessionId: result._id,
               customerNumber,
               businessId: context.user.business,
+              model: result.callDetails?.session?.model,
             }));
           } catch (error) {
             throw new GraphQLError(error.message || "VoiceLink call failed", { extensions: { code: "INTERNAL_SERVER_ERROR" } });

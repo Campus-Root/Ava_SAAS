@@ -271,6 +271,7 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
                 callSessionId: result._id,
                 customerNumber,
                 businessId: business,
+                model: result.callDetails?.session?.model,
             }));
             return res.status(200).json({ success: true, message: 'Call initiated successfully', data: result });
         }
