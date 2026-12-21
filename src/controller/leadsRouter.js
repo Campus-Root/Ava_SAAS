@@ -6,7 +6,7 @@ import { AgentModel, CallSession, Channel, Conversation, Lead, Message, Provider
 import { sendKafkaMessage } from '../utils/kafka.js';
 import { documentTypes } from '../utils/graphqlTools.js';
 import { normalizePhoneNumber } from '../utils/setup.js';
-import { placeVoiceLinkCall, voiceLinkCustomerNumber, voiceLinkDialBody } from '../utils/voiceLinkDial.js';
+import { voiceLinkCustomerNumber, voiceLinkTaskData } from '../utils/voiceLinkDial.js';
 import { uploadFileToWhatsApp } from '../utils/whatsapp-app-bootstrap.js';
 import { sessionMedia } from '../utils/CallSessions.js';
 import { constructWhatsappMessageFromTemplate } from '../graphql/campaigns/helpers.js';
@@ -239,6 +239,9 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
             if (!channel.config?.didNumber || !channel.config?.clientId) {
                 return res.status(400).json({ success: false, message: 'VoiceLink channel is missing a mapped DID' });
             }
+            if (!channel.apiAuthenticator?._id) {
+                return res.status(400).json({ success: false, message: 'VoiceLink channel is missing apiAuthenticator' });
+            }
             const agentDetails = await AgentModel.findOne({ channels: channelId });
             let lastConversation = await Conversation.findOne({ lead: id, channel: channelId, business });
             if (!lastConversation) {
@@ -266,13 +269,14 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
                     }),
                 },
             });
-            await placeVoiceLinkCall(voiceLinkDialBody({
+            const body = voiceLinkTaskData({
                 channel,
                 callSessionId: result._id,
                 customerNumber,
                 businessId: business,
                 model: result.callDetails?.session?.model,
-            }));
+            });
+            await axios.post('https://chat.avakado.ai/aux/external-api-call', body, { headers: { 'Content-Type': 'application/json' } });
             return res.status(200).json({ success: true, message: 'Call initiated successfully', data: result });
         }
 

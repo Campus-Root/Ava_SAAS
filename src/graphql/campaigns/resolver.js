@@ -152,6 +152,7 @@ export const campaignResolvers = {
                 }
                 case "VoiceLink": {
                     if (!channel.config?.didNumber || !channel.config?.clientId) throw new GraphQLError("VoiceLink channel is missing a mapped DID");
+                    if (!channel.apiAuthenticator?._id) throw new GraphQLError("VoiceLink channel is missing apiAuthenticator");
                     const agentDetails = await AgentModel.findOne({ channels: channelId });
                     if (!agentDetails) throw new GraphQLError("agentDetails is required");
                     const model = agentDetails?.modelConfig?.model;
@@ -295,6 +296,10 @@ export const campaignResolvers = {
                     break;
                 }
                 case "VoiceLink": {
+                    if (!channel.apiAuthenticator?._id) {
+                        await newCampaign.deleteOne();
+                        throw new GraphQLError("VoiceLink channel is missing apiAuthenticator", { extensions: { code: "BAD_REQUEST" } });
+                    }
                     for (const leadId of leadIds) {
                         const lead = await Lead.findById(leadId);
                         if (!lead) {

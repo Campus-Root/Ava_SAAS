@@ -70,6 +70,7 @@ function assertProviderReady(channel, config, mode) {
   }
   if (providerName === 'VoiceLink') {
     if (!channel.config?.didNumber || !channel.config?.clientId) throw channelError('VoiceLink channel is missing a mapped DID');
+    if (!channel.apiAuthenticator?._id) throw channelError('VoiceLink channel is missing apiAuthenticator');
   }
   if (providerName === 'Exotel') {
     const { exophone, appId } = channel.config || {};

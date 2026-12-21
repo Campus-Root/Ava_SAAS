@@ -1,5 +1,8 @@
 import { normalizePhoneNumber, PROVIDER_MAP } from "./setup.js";
 
+/** Api.title = voicelink.calls.addLead — same generic external-api-call path as Exotel. */
+export const VOICELINK_ADD_LEAD_API_ID = "6af86631a5b2829d4d5d082d";
+
 export function voiceLinkCustomerNumber(phone) {
     const normalized = normalizePhoneNumber(phone?.handle, phone?.metadata?.country ?? "IN");
     if (!normalized || normalized.countryCallingCode !== "91" || !/^\d{10}$/.test(normalized.nationalNumber)) return null;
@@ -28,7 +31,13 @@ export function voiceLinkDialBody({ channel, callSessionId, customerNumber, busi
 }
 
 export function voiceLinkTaskData(args) {
-    return { provider: "VoiceLink", input: voiceLinkDialBody(args) };
+    const authId = args.authId ?? args.channel?.apiAuthenticator?._id ?? args.channel?.apiAuthenticator;
+    if (!authId) throw new Error("VoiceLink channel apiAuthenticator is required");
+    return {
+        input: voiceLinkDialBody(args),
+        apiId: VOICELINK_ADD_LEAD_API_ID,
+        authId: String(authId),
+    };
 }
 
 export async function placeVoiceLinkCall(body) {

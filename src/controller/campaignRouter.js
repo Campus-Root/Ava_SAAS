@@ -141,6 +141,11 @@ campaignRoutes.post('/', authMiddleware, async (req, res) => {
                     campaign = null;
                     return res.status(400).json({ success: false, message: 'VoiceLink channel is missing a mapped DID' });
                 }
+                if (!channel.apiAuthenticator?._id) {
+                    await campaign.deleteOne();
+                    campaign = null;
+                    return res.status(400).json({ success: false, message: 'VoiceLink channel is missing apiAuthenticator' });
+                }
                 for (const leadId of leadIds) {
                     const lead = await Lead.findById(leadId);
                     if (!lead) {

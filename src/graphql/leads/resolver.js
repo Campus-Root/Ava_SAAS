@@ -13,18 +13,17 @@ import {
 } from "../../utils/leadDuplicateUtils.js";
 import { Channel } from '@avakado.ai/schemas';
 import { sendKafkaMessage } from "../../utils/kafka.js";
-import { Message, MessageSession } from '@avakado.ai/schemas';
+import { Message } from '@avakado.ai/schemas';
 import { Providers } from '@avakado.ai/schemas';
 import { uploadFileToWhatsApp } from "../../utils/whatsapp-app-bootstrap.js";
 import { Conversation } from "@avakado.ai/schemas";
 import { AgentModel } from '@avakado.ai/schemas';
-import { fireAndForgetAxios } from "../../utils/fireAndForget.js";
 import { normalizePhoneNumber } from "../../utils/setup.js";
 import axios from "axios";
 import mongoose from "mongoose";
 import { CallSession } from '@avakado.ai/schemas';
 import { sessionMedia } from "../../utils/CallSessions.js";
-import { placeVoiceLinkCall, voiceLinkCustomerNumber, voiceLinkDialBody } from "../../utils/voiceLinkDial.js";
+import { voiceLinkCustomerNumber, voiceLinkTaskData } from "../../utils/voiceLinkDial.js";
 import { contactDirectMessage } from "../../utils/messagingChannels.js";
 import { constructWhatsappMessageFromTemplate } from "../campaigns/helpers.js";
 
@@ -350,6 +349,9 @@ export const leadResolvers = {
           if (!channel.config?.didNumber || !channel.config?.clientId) {
             throw new GraphQLError("VoiceLink channel is missing a mapped DID", { extensions: { code: "BAD_REQUEST" } });
           }
+          if (!channel.apiAuthenticator?._id) {
+            throw new GraphQLError("VoiceLink channel is missing apiAuthenticator", { extensions: { code: "BAD_REQUEST" } });
+          }
           let lastConversation = await Conversation.findOne({ lead: id, channel: channelId, business: context.user.business });
           const agentDetails = await AgentModel.findOne({ channels: channelId });
           if (!lastConversation) lastConversation = await Conversation.create({ lead: id, channel: channelId, agent: agentDetails?._id, business: context.user.business, externalConversationId: customerNumber });
@@ -369,16 +371,18 @@ export const leadResolvers = {
               }),
             },
           });
+          const body = voiceLinkTaskData({
+            channel,
+            callSessionId: result._id,
+            customerNumber,
+            businessId: context.user.business,
+            model: result.callDetails?.session?.model,
+          });
           try {
-            await placeVoiceLinkCall(voiceLinkDialBody({
-              channel,
-              callSessionId: result._id,
-              customerNumber,
-              businessId: context.user.business,
-              model: result.callDetails?.session?.model,
-            }));
+            await axios.post(`https://chat.avakado.ai/aux/external-api-call`, body, { headers: { 'Content-Type': 'application/json' } });
           } catch (error) {
-            throw new GraphQLError(error.message || "VoiceLink call failed", { extensions: { code: "INTERNAL_SERVER_ERROR" } });
+            const message = error?.response?.data?.message || error?.response?.data || error.message || "Unknown error";
+            throw new GraphQLError(`Error contacting lead: ${JSON.stringify(message)}`, { extensions: { code: "INTERNAL_SERVER_ERROR" } });
           }
           break;
         }
