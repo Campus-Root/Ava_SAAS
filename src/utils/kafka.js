@@ -20,9 +20,7 @@ export async function sendKafkaMessage({ topic, message, messages, acks = -1, })
     try {
         await producer.connect()
         await producer.send({ topic, messages: batch, acks })
-        console.log('[campaign-debug]', 'kafka.sent', JSON.stringify({ topic, keys: batch.map((item) => item.key) }));
     } catch (error) {
-        console.error('[campaign-debug]', 'kafka.failed', JSON.stringify({ topic, keys: batch.map((item) => item.key), message: error.message }));
         console.error('Error sending Kafka message:', error)
     } finally {
         await producer.disconnect()

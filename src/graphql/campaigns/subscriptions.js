@@ -8,7 +8,6 @@ import { campaignCronJobSpec } from '../../services/campaignEvents.js';
 import { constructWhatsappMessageFromTemplate } from './helpers.js';
 import { sessionMedia } from '../../utils/CallSessions.js';
 import { voiceLinkCustomerNumber, voiceLinkTaskData } from '../../utils/voiceLinkDial.js';
-import { campaignError, campaignLog } from '../../utils/campaignLog.js';
 import { buildDirectMessageTasks, validateDirectMessageCampaign } from '../../utils/messagingChannels.js';
 import { assertUser } from '../progress/auth.js';
 import { errorText, feed, progressSnapshot } from '../progress/events.js';
@@ -382,7 +381,6 @@ export async function* createCampaignStream(_, { name, channelId, leadIds, confi
   let campaign = null;
   let committed = false;
 
-  campaignLog('create.stream.received', { name, channelId, leadCount: total, scheduledAt: when, business: String(user.business || '') });
   try {
     if (!ids.length) throw channelError('leadIds are required', 'BAD_USER_INPUT');
     const channel = await Channel.findById(channelId, '_id name config provider apiAuthenticator')
@@ -390,7 +388,6 @@ export async function* createCampaignStream(_, { name, channelId, leadIds, confi
       .populate('apiAuthenticator');
     if (!channel) throw channelError('Channel not found', 'NOT_FOUND');
     const providerName = assertProviderReady(channel, campaignConfig, 'create');
-    campaignLog('create.stream.channel', { name, channelId, provider: providerName, leadCount: total, scheduledAt: when, didNumber: channel.config?.didNumber || null, clientId: channel.config?.clientId || null, authId: channel.apiAuthenticator?._id ? String(channel.apiAuthenticator._id) : null });
 
     campaign = await Campaign.create({
       name,
@@ -486,12 +483,10 @@ export async function* createCampaignStream(_, { name, channelId, leadIds, confi
 
     await Task.insertMany(tasks.map((task) => ({ ...task, campaign: campaign._id, business: user.business })));
     const cronSpec = campaignCronJobSpec(campaign, when);
-    campaignLog('create.stream.tasks', { campaignId: String(campaign._id), taskCount: tasks.length, runAt: cronSpec.runAt, url: cronSpec.url });
     await sendKafkaMessage({
       topic: 'cron-job',
       messages: [{ key: 'create', value: JSON.stringify(cronSpec) }],
     });
-    campaignLog('create.stream.scheduled', { campaignId: String(campaign._id) });
     committed = true;
     try {
       await populateCampaign(campaign, info);
@@ -509,7 +504,6 @@ export async function* createCampaignStream(_, { name, channelId, leadIds, confi
       campaign,
     });
   } catch (error) {
-    campaignError('create.stream.failed', error, { campaignId: campaign?._id ? String(campaign._id) : null, processed, total });
     yield feed(CREATE_FIELD, {
       progress: progressSnapshot({
         phase: 'failed',

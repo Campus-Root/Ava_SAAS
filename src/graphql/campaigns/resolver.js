@@ -17,7 +17,6 @@ import { campaignCronJobSpec } from "../../services/campaignEvents.js";
 import { constructWhatsappMessageFromTemplate } from "./helpers.js";
 import { sessionMedia } from "../../utils/CallSessions.js";
 import { voiceLinkCustomerNumber, voiceLinkTaskData } from "../../utils/voiceLinkDial.js";
-import { campaignError, campaignLog } from "../../utils/campaignLog.js";
 import { buildDirectMessageTasks, validateDirectMessageCampaign } from "../../utils/messagingChannels.js";
 export const campaignResolvers = {
     Query: {
@@ -215,13 +214,11 @@ export const campaignResolvers = {
     },
     Mutation: {
         createCampaign: async (_, { name, channelId, leadIds, config = { retries: 1 }, scheduledAt = new Date(Date.now() + 10 * 60 * 1000) }, context, info) => {
-            campaignLog('create.graphql.received', { name, channelId, leadCount: leadIds?.length || 0, scheduledAt, business: String(context.user?.business || '') });
             try {
             const requestedFields = graphqlFields(info, {}, { processArguments: false });
             const { projection, nested } = flattenFields(requestedFields);
             const channel = await Channel.findById(channelId, "_id name config provider apiAuthenticator").populate("provider").populate("apiAuthenticator");
             if (!channel) throw new GraphQLError("Channel not found");
-            campaignLog('create.graphql.channel', { campaignChannel: channelId, provider: channel.provider?.name || null, didNumber: channel.config?.didNumber || null, clientId: channel.config?.clientId || null, authId: channel.apiAuthenticator?._id ? String(channel.apiAuthenticator._id) : null });
             const tasks = [];
             const newCampaign = await Campaign.create({ name, business: context.user.business, channel: channelId, leads: leadIds, config, status: "pending", timeLines: { scheduledAt: new Date(scheduledAt), startedAt: null, completedAt: null, cancelledAt: null }, cancel_requested: false, createdBy: context.user._id, });
             switch (channel.provider.name) {
@@ -420,19 +417,16 @@ export const campaignResolvers = {
             }
             await Task.insertMany(tasks.map(task => ({ ...task, campaign: newCampaign._id, business: context.user.business })));
             const cronSpec = campaignCronJobSpec(newCampaign, scheduledAt);
-            campaignLog('create.graphql.tasks', { campaignId: String(newCampaign._id), taskCount: tasks.length, runAt: cronSpec.runAt, url: cronSpec.url });
             await sendKafkaMessage({
                 topic: 'cron-job', messages: [{
                     key: "create",
                     value: JSON.stringify(cronSpec)
                 }]
             });
-            campaignLog('create.graphql.scheduled', { campaignId: String(newCampaign._id) });
             await User.populate(newCampaign, { path: 'createdBy', select: nested.createdBy });
             await Channel.populate(newCampaign, { path: 'channel', select: nested.channel });
             return newCampaign;
             } catch (error) {
-                campaignError('create.graphql.failed', error, { name, channelId });
                 throw error;
             }
         },
