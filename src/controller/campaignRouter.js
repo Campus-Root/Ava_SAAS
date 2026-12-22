@@ -9,6 +9,7 @@ import { sessionMedia } from '../utils/CallSessions.js';
 import { constructWhatsappMessageFromTemplate } from '../graphql/campaigns/helpers.js';
 import { buildDirectMessageTasks } from '../utils/messagingChannels.js';
 import { voiceLinkCustomerNumber, voiceLinkTaskData } from '../utils/voiceLinkDial.js';
+import { campaignError, campaignLog } from '../utils/campaignLog.js';
 
 export const campaignRoutes = Router();
 
@@ -46,12 +47,14 @@ campaignRoutes.post('/', authMiddleware, async (req, res) => {
     try {
         const { business, _id: userId, name: userName } = req.user;
         const { name, channelId, leadIds, config = { retries: 1 }, scheduledAt = new Date(Date.now() + 10 * 60 * 1000) } = req.body;
+        campaignLog('create.rest.received', { name, channelId, leadCount: Array.isArray(leadIds) ? leadIds.length : 0, scheduledAt, retries: config?.retries ?? null, business: String(business) });
         if (!name || !channelId || !Array.isArray(leadIds) || leadIds.length === 0) {
             return res.status(400).json({ success: false, message: 'name, channelId, and leadIds are required' });
         }
         const channel = await Channel.findById(channelId, '_id name config provider apiAuthenticator').populate('provider').populate('apiAuthenticator');
         if (!channel) return res.status(404).json({ success: false, message: 'Channel not found' });
         if (!channel.provider?.name) return res.status(400).json({ success: false, message: 'Channel has no provider' });
+        campaignLog('create.rest.channel', { channelId, provider: channel.provider.name, didNumber: channel.config?.didNumber || null, clientId: channel.config?.clientId || null, authId: channel.apiAuthenticator?._id ? String(channel.apiAuthenticator._id) : null });
 
         const runAt = new Date(scheduledAt);
         campaign = await Campaign.create({
@@ -137,11 +140,13 @@ campaignRoutes.post('/', authMiddleware, async (req, res) => {
             }
             case 'VoiceLink': {
                 if (!channel.config?.didNumber || !channel.config?.clientId) {
+                    campaignLog('create.rest.voicelink-missing-did', { campaignId: String(campaign._id), didNumber: channel.config?.didNumber || null, clientId: channel.config?.clientId || null });
                     await campaign.deleteOne();
                     campaign = null;
                     return res.status(400).json({ success: false, message: 'VoiceLink channel is missing a mapped DID' });
                 }
                 if (!channel.apiAuthenticator?._id) {
+                    campaignLog('create.rest.voicelink-missing-auth', { campaignId: String(campaign._id) });
                     await campaign.deleteOne();
                     campaign = null;
                     return res.status(400).json({ success: false, message: 'VoiceLink channel is missing apiAuthenticator' });
@@ -283,13 +288,16 @@ campaignRoutes.post('/', authMiddleware, async (req, res) => {
         }
 
         await Task.insertMany(tasks.map((task) => ({ ...task, campaign: campaign._id, business })));
+        campaignLog('create.rest.tasks', { campaignId: String(campaign._id), taskCount: tasks.length, references: tasks.map((task) => task.references) });
+        const cronSpec = campaignCronJobSpec(campaign, runAt);
         await sendKafkaMessage({
             topic: 'cron-job',
-            messages: [{ key: 'create', value: JSON.stringify(campaignCronJobSpec(campaign, runAt)) }],
+            messages: [{ key: 'create', value: JSON.stringify(cronSpec) }],
         });
+        campaignLog('create.rest.scheduled', { campaignId: String(campaign._id), runAt: cronSpec.runAt, url: cronSpec.url });
         res.status(200).json({ success: true, message: 'Campaign created successfully', data: campaign });
     } catch (error) {
-        console.error(error);
+        campaignError('create.rest.failed', error, { campaignId: campaign?._id ? String(campaign._id) : null });
         if (campaign) await campaign.deleteOne().catch(() => { });
         res.status(500).json({ success: false, message: 'Failed to create campaign', error: error.message });
     }
