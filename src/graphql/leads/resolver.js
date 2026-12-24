@@ -355,6 +355,7 @@ export const leadResolvers = {
           let lastConversation = await Conversation.findOne({ lead: id, channel: channelId, business: context.user.business });
           const agentDetails = await AgentModel.findOne({ channels: channelId });
           if (!lastConversation) lastConversation = await Conversation.create({ lead: id, channel: channelId, agent: agentDetails?._id, business: context.user.business, externalConversationId: customerNumber });
+          else if (lastConversation.status !== "open" && !["closed", "archived", "spam"].includes(lastConversation.status)) await lastConversation.updateStatus("open");
           result = await CallSession.create({
             lead: id,
             agent: agentDetails?._id,
@@ -399,6 +400,7 @@ export const leadResolvers = {
           let lastConversation = await Conversation.findOne({ lead: id, channel: channelId, business: context.user.business });
           const agentDetails = await AgentModel.findOne({ channels: channelId })
           if (!lastConversation) lastConversation = await Conversation.create({ lead: id, channel: channelId, agent: agentDetails?._id, business: context.user.business, externalConversationId: leadPhoneNumber });
+          else if (lastConversation.status !== "open" && !["closed", "archived", "spam"].includes(lastConversation.status)) await lastConversation.updateStatus("open");
           result = await CallSession.create({
             lead: id,
             agent: agentDetails?._id,

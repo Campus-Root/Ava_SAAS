@@ -252,6 +252,8 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
                     business,
                     externalConversationId: customerNumber,
                 });
+            } else if (lastConversation.status !== 'open' && !['closed', 'archived', 'spam'].includes(lastConversation.status)) {
+                await lastConversation.updateStatus('open');
             }
             const result = await CallSession.create({
                 lead: id,
@@ -297,6 +299,8 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
                     business,
                     externalConversationId: leadPhoneNumber,
                 });
+            } else if (lastConversation.status !== 'open' && !['closed', 'archived', 'spam'].includes(lastConversation.status)) {
+                await lastConversation.updateStatus('open');
             }
             const result = await CallSession.create({
                 lead: id,
