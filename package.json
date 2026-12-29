@@ -6,7 +6,8 @@
     "start": "node -r dotenv/config src/index.js",
     "dev": "nodemon src/index.js",
     "test:auth": "node --test test/auth/*.test.js",
-    "test:mcp": "node --test test/mcp/*.test.js"
+    "test:mcp": "node --test test/mcp/*.test.js",
+    "test:contracts": "node --test test/contracts/*.test.js"
   },
   "type": "module",
   "keywords": [],
@@ -16,6 +17,7 @@
   "dependencies": {
     "@apollo/server": "^5.0.0",
     "@as-integrations/express5": "^1.1.2",
+    "@avakado.ai/persistence": "^1.0.0",
     "@avakado.ai/providers": "^1.0.35",
     "@avakado.ai/schemas": "^1.1.41",
     "@avakado.ai/token-dollars": "^1.0.30",
