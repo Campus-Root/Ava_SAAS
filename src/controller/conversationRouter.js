@@ -21,6 +21,8 @@ function idList(...values) {
 conversationRoutes.get('/', authMiddleware, async (req, res) => {
     try {
         const { business } = req.user;
+        const { resolveTenantStore } = await import("@avakado.ai/persistence");
+        await resolveTenantStore(business);
         const { page = 1, limit = 10, status, priority, id, leadId, leadIds, channelId, channelIds, agentIds, campaignIds, from, to } = req.query;
         const filter = { business };
         if (id) filter._id = id;

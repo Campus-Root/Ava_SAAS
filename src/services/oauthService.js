@@ -472,7 +472,18 @@ export async function verifyAccessJwt(accessToken) {
 export async function authenticatePassword(email, password) {
     const user = await User.findOne({ email });
     if (!user || !user._id) throw new GraphQLError("Invalid email", { extensions: { code: "UNAUTHENTICATED" } });
-    if (!bcrypt.compareSync(password, user.password)) throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
+    const { workosConfigured, workosAuthenticatePassword } = await import("@avakado.ai/persistence");
+    if (workosConfigured()) {
+        try {
+            await workosAuthenticatePassword(email, password);
+        } catch (error) {
+            if (!user.password || !bcrypt.compareSync(password, user.password)) {
+                throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
+            }
+        }
+    } else if (!bcrypt.compareSync(password, user.password)) {
+        throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
+    }
     if (!user.isVerified) throw new GraphQLError("Email not verified", { extensions: { code: "UNAUTHENTICATED" } });
     const safe = user.toObject();
     delete safe.password;

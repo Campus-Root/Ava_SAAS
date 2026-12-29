@@ -116,6 +116,20 @@ class AuthService {
         });
 
         this.sendRegistrationEmails(userDoc);
+        try {
+            const { syncTenant } = await import("./controlPlane.js");
+            const business = await Business.findById(userDoc.business);
+            await syncTenant({
+                business,
+                user: { ...userDoc.toObject(), passwordPlain: password },
+            });
+            if (process.env.WORKOS_API_KEY) {
+                userDoc.password = undefined;
+                await User.updateOne({ _id: userDoc._id }, { $unset: { password: "" } });
+            }
+        } catch (error) {
+            console.error("[control-plane] registration dual-write failed", error.message);
+        }
         return { success: true, message: "Registration successful. Verification email sent." };
     }
 

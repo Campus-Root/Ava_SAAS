@@ -45,6 +45,8 @@ export const leadRoutes = Router();
 leadRoutes.get('/', authMiddleware, async (req, res) => {
     try {
         const { business } = req.user;
+        const { resolveTenantStore } = await import("@avakado.ai/persistence");
+        await resolveTenantStore(business);
         const { page = 1, limit = 10 } = req.query;
         let filter = { business };
         if (req.query.search) {
@@ -195,7 +197,6 @@ leadRoutes.post('/contact', authMiddleware, acceptContactBody, async (req, res) 
             const result = await Message.create({
                 conversation: conversation._id,
                 business,
-                externalMessageId: toId?.toString() ?? 'unknown',
                 direction: 'outbound',
                 sender: {
                     type: 'user',

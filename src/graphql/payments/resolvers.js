@@ -11,6 +11,8 @@ import {
 import { Business } from "@avakado.ai/schemas";
 import { RazorPayService } from "../../services/razorPayService.js";
 import { canClaimFreeTrial, freeTrialGrant, freeTrialResetJob, topupAllowed, buildTopupPaymentDoc } from "../../services/billingRules.js";
+import { grantTrialCredits, setCreditsActive } from "../../services/wallet.js";
+import { upsertEntitlement } from "@avakado.ai/persistence";
 
 
 import { CHANGEABLE_STATUSES, PAID_PLAN_TYPES, periodEndResetJob, planChangeApplyAt, planChangeKind } from "../../services/creditsCycle.js";
@@ -102,6 +104,29 @@ export const paymentResolvers = {
                     totalDocuments
                 }
             };
+        },
+        async paymentHistory(_, { page = 1, limit = 10 }, context) {
+            const payments = await Payment.find({ business: context.user.business }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean();
+            const hydrated = [];
+            for (const payment of payments) {
+                let gateway = null;
+                if (payment.gatewayPaymentId) {
+                    try { gateway = await RazorPayService.fetchPayment(payment.gatewayPaymentId); } catch { gateway = null; }
+                }
+                hydrated.push({
+                    _id: payment._id,
+                    status: gateway?.status || payment.status,
+                    amount: gateway ? { value: (gateway.amount || 0) / 100, currency: gateway.currency } : payment.amount,
+                    gatewayPaymentId: payment.gatewayPaymentId,
+                    invoiceId: payment.gatewayInvoiceId,
+                    paidAt: payment.paidAt,
+                });
+            }
+            return { data: hydrated, page, limit };
+        },
+        async tenantUsage(_, __, context) {
+            const { measureTenantStorage } = await import("../../services/tenantUsage.js");
+            return measureTenantStorage(context.user.business);
         }
     },
     Mutation: {
@@ -144,7 +169,8 @@ export const paymentResolvers = {
             if (!claim.ok && claim.reason === "not_expired") throw new GraphQLError("Free trial not expired", { extensions: { code: "BAD_USER_INPUT" } });
             if (!claim.ok && claim.reason === "has_subscription") throw new GraphQLError("An active subscription already exists. Use upgrade or downgrade.", { extensions: { code: "BAD_USER_INPUT" } });
             const trial = freeTrialGrant();
-            const updated = await Business.findByIdAndUpdate(business._id, { $set: { "credits.freeTrailClaimed": trial.freeTrailClaimed, "credits.active": trial.active, "credits.balance": trial.balance, "credits.lastUpdated": new Date(), "credits.freeTrailExpiry": trial.freeTrailExpiry } }, { new: true, select: "credits" });
+            await grantTrialCredits({ businessId: business._id, credits: trial.balance, freeTrailExpiry: trial.freeTrailExpiry });
+            const updated = await Business.findById(business._id).select("credits");
             await scheduleResetCredits(freeTrialResetJob(business._id, trial.freeTrailExpiry));
             return updated.credits;
         },
@@ -166,6 +192,12 @@ export const paymentResolvers = {
                 rzpSub = await RazorPayService.createSubscription({ plan_id: razorpayPlanId(plan), notes: { subscriptionId: subscription._id.toString(), businessId: context.user.business.toString(), planId: plan._id.toString(), planCode: plan.code, action: "start", credits: String(plan.credits || 0) } });
                 applyGatewayBilling(subscription, rzpSub);
                 await subscription.save();
+                await upsertEntitlement({
+                    tenantId: context.user.business,
+                    razorpaySubscriptionId: rzpSub?.id,
+                    planCode: plan.code,
+                    status: "pending_payment",
+                });
             } catch (error) {
                 console.error(error);
                 if (subscription) await Subscription.findByIdAndDelete(subscription._id);
@@ -326,7 +358,7 @@ export const paymentResolvers = {
                 subscription.status = "paused";
                 applyGatewayBilling(subscription, rzpSub);
                 await subscription.save();
-                await Business.findByIdAndUpdate(context.user.business, { $set: { "credits.active": false, "credits.lastUpdated": new Date() } });
+                await setCreditsActive(context.user.business, false);
             } catch (error) {
                 console.error(error);
                 const razorpayMessage = error?.error?.description || error?.message || "Failed to pause subscription";

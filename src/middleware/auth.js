@@ -5,7 +5,7 @@ import { readSession, rememberSession } from "../services/sessionCache.js";
 import { REFRESH_COOKIE_NAME, sendRenewedAccessToken } from "../utils/authCookies.js";
 
 export async function authenticateBearer(req, res, token) {
-    const cached = readSession(token);
+    const cached = await readSession(token);
     if (cached) {
         const exp = jwt.decode(token)?.exp;
         if (!exp || exp * 1000 > Date.now()) return { user: cached, accessToken: token };
@@ -19,7 +19,7 @@ export async function authenticateBearer(req, res, token) {
             user = (await AuthService.verifyDecodedToken(data.decoded)).data;
         }
         if (!user?._id) return { error: "Invalid decoded token payload" };
-        rememberSession(token, user, { jti: data.decoded?.jti, cid: data.decoded?.cid });
+        await rememberSession(token, user, { jti: data.decoded?.jti, cid: data.decoded?.cid });
         return { user, accessToken: token };
     }
     if (message === "jwt expired") {

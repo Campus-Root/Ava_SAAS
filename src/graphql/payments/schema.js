@@ -155,6 +155,8 @@ type Query {
     fetchPublicPlans(code: String, name: String, type: PlanTypeEnum, status: PlanStatusEnum, id: ID, sort: JSON): [Plan]
     fetchPlans(code: String, name: String, type: PlanTypeEnum, status: PlanStatusEnum, id: ID, sort: JSON): [Plan]
     subscriptionHistory(page: Int, limit: Int, id: ID, planId: ID, status: SubscriptionStatusEnum, startedAt: DateTime, endedAt: DateTime, cancelledAt: DateTime, sort: JSON): SubscriptionPagination @requireScope(scope: "subscription:read") @requireBusinessAccess
+    paymentHistory(page: Int, limit: Int): JSON @requireScope(scope: "subscription:read") @requireBusinessAccess
+    tenantUsage: JSON @requireScope(scope: "business:view_analytics") @requireBusinessAccess
 }
 
 type Mutation {

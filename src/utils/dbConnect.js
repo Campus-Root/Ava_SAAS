@@ -32,6 +32,12 @@ export const initialize = async () => {
         await Promise.all([
             connectDB(),
         ])
+        try {
+            const { initializeControlPlane } = await import("../services/controlPlane.js");
+            await initializeControlPlane();
+        } catch (error) {
+            console.error("Control plane initialization skipped:", error.message);
+        }
         console.log('Application initialized successfully');
     } catch (err) {
         console.error('Error during initialization:', err);

@@ -299,7 +299,6 @@ export const leadResolvers = {
           result = await Message.create({
             conversation: conversation._id,
             business: context.user.business,
-            externalMessageId: toId?.toString() ?? 'unknown',
             direction: 'outbound',
             sender: {
               type: 'user',

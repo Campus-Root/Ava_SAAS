@@ -2,6 +2,7 @@ import { cost as tokenCost } from '@avakado.ai/token-dollars';
 import { Business } from '@avakado.ai/schemas';
 import { creditsFromUsd, DEFAULT_SPEND_RATIO } from './creditsCycle.js';
 import { sendKafkaMessage } from '../utils/kafka.js';
+import { readBusinessCredits } from './wallet.js';
 
 export const AI_CREDITS_MIN = 2;
 
@@ -13,10 +14,10 @@ const JEV_INPUT_USD_PER_MILLION = 0.042;
 
 export async function assertAiCredits(businessId) {
     if (!businessId) return { ok: false, reason: 'business_missing', balance: 0 };
-    const business = await Business.findById(businessId).select('credits');
-    if (!business) return { ok: false, reason: 'business_not_found', balance: 0 };
-    const balance = Number(business.credits?.balance) || 0;
-    const active = business.credits?.active !== false;
+    const credits = await readBusinessCredits(businessId);
+    if (!credits) return { ok: false, reason: 'business_not_found', balance: 0 };
+    const balance = Number(credits.balance) || 0;
+    const active = credits.active !== false;
     const ok = active && balance > AI_CREDITS_MIN;
     return { ok, balance, active, reason: ok ? null : (!active ? 'inactive' : 'low_balance') };
 }
