@@ -50,5 +50,17 @@ export async function resetPassword(User, { token, email, password }) {
     if (!previous) {
         throw new GraphQLError('Invalid or expired reset link', { extensions: { code: 'UNAUTHENTICATED' } });
     }
+    try {
+        const { workosConfigured, workosSetPassword } = await import('@avakado.ai/persistence');
+        if (workosConfigured()) {
+            await workosSetPassword({
+                email: previous.email,
+                externalId: previous._id ? String(previous._id) : undefined,
+                password,
+            });
+        }
+    } catch (error) {
+        console.error('[workos] password reset sync failed', error.message);
+    }
     return { success: true, message: 'Password updated. You can log in.' };
 }

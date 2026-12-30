@@ -6,9 +6,9 @@ import {
     upsertMember,
     upsertTenant,
     workosConfigured,
-    workosCreateOrganization,
-    workosCreateUser,
     workosEnsureMembership,
+    workosEnsureOrganization,
+    workosEnsureUser,
 } from "@avakado.ai/persistence";
 
 export async function initializeControlPlane() {
@@ -27,17 +27,27 @@ export async function syncTenant({ business, user }) {
     let workosUserId = null;
     if (workosConfigured()) {
         try {
-            const org = await workosCreateOrganization(business.name || String(business._id));
+            const org = await workosEnsureOrganization({
+                name: business.name || String(business._id),
+                externalId: String(business._id),
+            });
             workosOrgId = org?.id || null;
             if (user?.email) {
-                const created = await workosCreateUser({
+                const created = await workosEnsureUser({
                     email: user.email,
                     password: user.passwordPlain || undefined,
-                    firstName: user.name,
+                    passwordHash: user.passwordPlain ? undefined : user.passwordHash,
+                    name: user.name,
+                    emailVerified: Boolean(user.isVerified),
+                    externalId: user._id ? String(user._id) : undefined,
                 });
                 workosUserId = created?.id || null;
                 if (workosUserId && workosOrgId) {
-                    await workosEnsureMembership({ userId: workosUserId, organizationId: workosOrgId });
+                    await workosEnsureMembership({
+                        userId: workosUserId,
+                        organizationId: workosOrgId,
+                        roleSlug: user.role === "manager" ? "member" : "admin",
+                    });
                 }
             }
         } catch (error) {

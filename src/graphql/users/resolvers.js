@@ -77,8 +77,12 @@ export const userResolvers = {
             const businessId = context.user.business;
             const newUser = await User.create({ name: user.name, email: user.email, password: hashedPassword, role: user.role, business: businessId, scopes: user.scopes || getDefaultScopesForRole(user.role), isVerified: false });
             try {
-                const { upsertMember } = await import("@avakado.ai/persistence");
-                await upsertMember({ tenantId: businessId, userId: newUser._id, email: newUser.email, role: newUser.role, scopes: newUser.scopes || [] });
+                const { syncTenant } = await import("../../services/controlPlane.js");
+                const business = await Business.findById(businessId);
+                await syncTenant({
+                    business,
+                    user: { ...newUser.toObject(), passwordPlain: user.password, isVerified: false },
+                });
             } catch (error) {
                 console.error("[control-plane] member dual-write failed", error.message);
             }

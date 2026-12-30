@@ -121,12 +121,8 @@ class AuthService {
             const business = await Business.findById(userDoc.business);
             await syncTenant({
                 business,
-                user: { ...userDoc.toObject(), passwordPlain: password },
+                user: { ...userDoc.toObject(), passwordPlain: password, isVerified: false },
             });
-            if (process.env.WORKOS_API_KEY) {
-                userDoc.password = undefined;
-                await User.updateOne({ _id: userDoc._id }, { $unset: { password: "" } });
-            }
         } catch (error) {
             console.error("[control-plane] registration dual-write failed", error.message);
         }

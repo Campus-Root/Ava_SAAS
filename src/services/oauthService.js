@@ -475,14 +475,26 @@ export async function authenticatePassword(email, password) {
     const { workosConfigured, workosAuthenticatePassword } = await import("@avakado.ai/persistence");
     if (workosConfigured()) {
         try {
-            await workosAuthenticatePassword(email, password);
+            const workosResult = await workosAuthenticatePassword(email, password);
+            console.log("[auth] login source=workos", {
+                userId: String(user._id),
+                workosUserId: workosResult?.user?.id || null,
+            });
         } catch (error) {
+            console.warn("[auth] WorkOS password auth failed, trying Mongo", {
+                userId: String(user._id),
+                reason: error.message,
+            });
             if (!user.password || !bcrypt.compareSync(password, user.password)) {
+                console.warn("[auth] login failed source=mongo-fallback", { userId: String(user._id) });
                 throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
             }
+            console.log("[auth] login source=mongo-fallback", { userId: String(user._id) });
         }
     } else if (!bcrypt.compareSync(password, user.password)) {
         throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
+    } else {
+        console.log("[auth] login source=mongo", { userId: String(user._id) });
     }
     if (!user.isVerified) throw new GraphQLError("Email not verified", { extensions: { code: "UNAUTHENTICATED" } });
     const safe = user.toObject();
