@@ -21,6 +21,57 @@ if [ ! -f "$ENV_SRC" ]; then
   exit 1
 fi
 
+ensure_docker() {
+  ping_docker() {
+    python3 - <<'PY'
+import os, socket, sys
+candidates = []
+host = os.environ.get("DOCKER_HOST", "")
+if host.startswith("unix://"):
+    candidates.append(host[len("unix://"):])
+candidates.extend([
+    os.path.expanduser("~/.docker/run/docker.sock"),
+    "/var/run/docker.sock",
+])
+seen = set()
+for path in candidates:
+    if not path or path in seen or not os.path.exists(path):
+        continue
+    seen.add(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(3)
+    try:
+        sock.connect(path)
+        sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        if b"OK" in sock.recv(64):
+            sys.exit(0)
+    except Exception:
+        pass
+    finally:
+        sock.close()
+sys.exit(1)
+PY
+  }
+
+  if ping_docker; then
+    return 0
+  fi
+
+  echo "Docker engine is not responding. Starting Docker Desktop..." >&2
+  open -a Docker >/dev/null 2>&1 || true
+  for _ in $(seq 1 40); do
+    if ping_docker; then
+      echo "Docker engine is ready"
+      return 0
+    fi
+    sleep 3
+  done
+  echo "Docker engine did not become ready. Restart Docker Desktop and rerun deploy.sh." >&2
+  exit 1
+}
+
+ensure_docker
+
 cd "$ROOT"
 git add -A
 if ! git diff --cached --quiet; then
@@ -44,7 +95,7 @@ cd ~/Ava_SAAS
 docker compose pull
 docker compose up -d --no-build --force-recreate --pull always
 for _ in $(seq 1 20); do
-  if curl -fsS http://127.0.0.1:3000/ >/dev/null && curl -fsS http://127.0.0.1:3002/ >/dev/null; then
+  if curl -fsS --max-time 5 http://127.0.0.1:3000/ >/dev/null && curl -fsS --max-time 5 http://127.0.0.1:3002/ >/dev/null; then
     echo "healthy"
     exit 0
   fi
