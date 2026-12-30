@@ -13,6 +13,7 @@ import { RazorPayService } from "../../services/razorPayService.js";
 import { canClaimFreeTrial, freeTrialGrant, freeTrialResetJob, topupAllowed, buildTopupPaymentDoc } from "../../services/billingRules.js";
 import { grantTrialCredits, setCreditsActive } from "../../services/wallet.js";
 import { upsertEntitlement } from "@avakado.ai/persistence";
+import { loadBillingContext, overlaySubscriptions, readPaymentHistory } from "../../services/billingRead.js";
 
 
 import { CHANGEABLE_STATUSES, PAID_PLAN_TYPES, periodEndResetJob, planChangeApplyAt, planChangeKind } from "../../services/creditsCycle.js";
@@ -87,16 +88,19 @@ export const paymentResolvers = {
             let filter = { business: context.user.business };
             if (id) filter._id = id;
             if (planId) filter.plan = planId;
-            if (status) filter.status = status;
             if (startedAt) filter.startedAt = { $gte: startedAt };
             if (endedAt) filter.endedAt = { $lte: endedAt };
             if (cancelledAt) filter.cancelledAt = { $lte: cancelledAt };
-            const subscriptions = await Subscription.find(filter).sort(sort).skip((page - 1) * limit).limit(limit);
+            const billing = await loadBillingContext(context.user.business);
+            const subscriptions = await Subscription.find(filter).sort(sort);
             if (populateFields?.plan) await Plan.populate(subscriptions, { path: "plan", select: populateFields.plan });
             if (populateFields?.pendingChange) await Subscription.populate(subscriptions, { path: "pendingChange.targetPlan", select: populateFields.pendingChange });
+            const overlaid = await overlaySubscriptions(subscriptions, billing);
+            const filtered = status ? overlaid.filter((subscription) => subscription.status === status) : overlaid;
+            const data = filtered.slice((page - 1) * limit, page * limit);
             const totalDocuments = await Subscription.countDocuments({ business: context.user.business });
             return {
-                data: subscriptions,
+                data,
                 metaData: {
                     page,
                     limit,
@@ -106,23 +110,7 @@ export const paymentResolvers = {
             };
         },
         async paymentHistory(_, { page = 1, limit = 10 }, context) {
-            const payments = await Payment.find({ business: context.user.business }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean();
-            const hydrated = [];
-            for (const payment of payments) {
-                let gateway = null;
-                if (payment.gatewayPaymentId) {
-                    try { gateway = await RazorPayService.fetchPayment(payment.gatewayPaymentId); } catch { gateway = null; }
-                }
-                hydrated.push({
-                    _id: payment._id,
-                    status: gateway?.status || payment.status,
-                    amount: gateway ? { value: (gateway.amount || 0) / 100, currency: gateway.currency } : payment.amount,
-                    gatewayPaymentId: payment.gatewayPaymentId,
-                    invoiceId: payment.gatewayInvoiceId,
-                    paidAt: payment.paidAt,
-                });
-            }
-            return { data: hydrated, page, limit };
+            return readPaymentHistory(context.user.business, { page, limit });
         },
         async tenantUsage(_, __, context) {
             const { measureTenantStorage } = await import("../../services/tenantUsage.js");

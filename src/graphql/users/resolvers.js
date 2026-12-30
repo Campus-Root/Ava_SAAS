@@ -43,6 +43,10 @@ export const userResolvers = {
                 await Business.populate(user, { path: 'business' });
                 await Subscription.populate(user, { path: 'business.credits.currentSubscription' });
                 await Plan.populate(user, { path: 'business.credits.currentSubscription.plan' });
+                if (user.business?.credits?.currentSubscription) {
+                    const { loadBillingContext, overlaySubscriptions } = await import("../../services/billingRead.js");
+                    await overlaySubscriptions([user.business.credits.currentSubscription], await loadBillingContext(user.business._id));
+                }
             }
             return user
         },
