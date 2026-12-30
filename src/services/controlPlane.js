@@ -54,16 +54,18 @@ export async function syncTenant({ business, user }) {
             console.error("[workos] tenant sync failed", error.message);
         }
     }
-    if (!postgresConfigured()) return;
-    await upsertTenant({ id: business._id, name: business.name, workosOrgId });
-    if (user?._id) {
-        await upsertMember({
-            tenantId: business._id,
-            userId: user._id,
-            email: user.email,
-            role: user.role,
-            scopes: user.scopes || [],
-            workosUserId,
-        });
+    if (postgresConfigured()) {
+        await upsertTenant({ id: business._id, name: business.name, workosOrgId });
+        if (user?._id) {
+            await upsertMember({
+                tenantId: business._id,
+                userId: user._id,
+                email: user.email,
+                role: user.role,
+                scopes: user.scopes || [],
+                workosUserId,
+            });
+        }
     }
+    return { workosOrgId, workosUserId };
 }

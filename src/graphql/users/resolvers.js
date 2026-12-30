@@ -12,7 +12,7 @@ import {
 import graphqlFields from 'graphql-fields';
 import { flattenFields } from '../../utils/graphqlTools.js';
 import AuthService from '../../services/authService.js';
-import { setRefreshCookie, setSsoCookie } from '../../utils/authCookies.js';
+import { REFRESH_COOKIE_NAME, setRefreshCookie, setSsoCookie } from '../../utils/authCookies.js';
 import { GraphQLError } from 'graphql';
 import { OpenAiLLM } from '../../utils/openai.js';
 import { Subscription } from '@avakado.ai/schemas';
@@ -25,7 +25,6 @@ import {
     findMutableOauthClient,
     forgetOauthClient,
     assertCanManageOauthClient,
-    signSsoToken,
 } from '../../services/oauthService.js';
 
 function requireUser(context) {
@@ -79,10 +78,13 @@ export const userResolvers = {
             try {
                 const { syncTenant } = await import("../../services/controlPlane.js");
                 const business = await Business.findById(businessId);
-                await syncTenant({
+                const synced = await syncTenant({
                     business,
                     user: { ...newUser.toObject(), passwordPlain: user.password, isVerified: false },
                 });
+                if (synced?.workosUserId) {
+                    await User.updateOne({ _id: newUser._id }, { $unset: { password: "" } });
+                }
             } catch (error) {
                 console.error("[control-plane] member dual-write failed", error.message);
             }
@@ -98,8 +100,9 @@ export const userResolvers = {
             const result = await User.findByIdAndDelete(id);
             return !!result;
         },
-        generateUserAccessToken: async (_, { expiresIn }, context) => {
-            const tokens = await AuthService.issueAccessForUser(context.user, expiresIn);
+        generateUserAccessToken: async (_, __, context) => {
+            const tokens = await AuthService.issueAccessForUser(context.user, context.req?.cookies?.[REFRESH_COOKIE_NAME]);
+            if (tokens.refresh_token) setRefreshCookie(context.res, tokens.refresh_token, { maxAge: 30 * 24 * 60 * 60 * 1000 });
             return tokens.access_token;
         },
         login: async (_, { input }, context) => {
@@ -107,8 +110,10 @@ export const userResolvers = {
             const ipAddress = context.req?.ip || context.req?.connection?.remoteAddress;
             const userAgent = context.req?.get('user-agent');
             const { accessToken, refreshToken, expiresIn, user } = await AuthService.login(email, password, ipAddress, userAgent)
-            if (refreshToken) setRefreshCookie(context.res, refreshToken, { maxAge: 30 * 24 * 60 * 60 * 1000 });
-            setSsoCookie(context.res, signSsoToken(user), { maxAge: 8 * 60 * 60 * 1000 });
+            if (refreshToken) {
+                setRefreshCookie(context.res, refreshToken, { maxAge: 30 * 24 * 60 * 60 * 1000 });
+                setSsoCookie(context.res, refreshToken, { maxAge: 30 * 24 * 60 * 60 * 1000 });
+            }
             return { accessToken, role: user.role, scopes: user.scopes || [], user, expiresIn };
         },
         register: async (_, { input }, context) => {
@@ -131,7 +136,6 @@ export const userResolvers = {
                 name: input.name,
                 redirectUris: input.redirectUris,
                 allowedOrigins: input.allowedOrigins || [],
-                grantMode: input.grantMode,
             });
             return { client: publicClientView(client), clientSecret };
         },
@@ -141,7 +145,7 @@ export const userResolvers = {
             if (input.name != null) client.name = input.name;
             if (input.redirectUris) client.redirectUris = input.redirectUris;
             if (input.allowedOrigins) client.allowedOrigins = input.allowedOrigins;
-            if (input.grantMode) client.grantMode = input.grantMode;
+            client.grantMode = "access_refresh";
             await client.save();
             return publicClientView(client);
         },

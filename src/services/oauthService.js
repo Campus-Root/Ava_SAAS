@@ -1,6 +1,5 @@
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
-import bcrypt from "bcryptjs";
 import { GraphQLError } from "graphql";
 import {
     OAuthClient,
@@ -11,8 +10,6 @@ import {
 } from "@avakado.ai/schemas";
 import { dashboardOrigin } from "./passwordReset.js";
 import { forgetSessionByJti, forgetSessionsForClient } from "./sessionCache.js";
-
-const { ACCESS_SECRET } = process.env;
 
 export const DASHBOARD_CLIENT_ID = process.env.AVA_DASHBOARD_CLIENT_ID || "ava_dashboard";
 export const OAUTH_ISSUER = process.env.OAUTH_ISSUER || "https://app.avakado.ai";
@@ -183,92 +180,75 @@ function scopeString(user) {
     return Array.isArray(user.scopes) ? user.scopes.join(" ") : "";
 }
 
-function accessExpiresIn(grantMode) {
-    return grantMode === "permanent" ? PERMANENT_TTL : ACCESS_TTL;
+function workosExpiresIn(accessToken) {
+    const payload = jwt.decode(accessToken);
+    return payload?.exp ? Math.max(1, payload.exp - Math.floor(Date.now() / 1000)) : 300;
 }
 
-function tokenUse(grantMode) {
-    return grantMode === "permanent" ? "permanent" : "access";
-}
-
-/** Access JWT claims: { iss, aud, sub, id, cid, sv, jti, scope, token_use, exp, iat }. Socket.IO/Chat only read `id`. */
-export function signAccessToken(user, client, expiresInOverride) {
-    const jti = crypto.randomUUID();
-    const expiresIn = expiresInOverride || accessExpiresIn(client.grantMode);
-    const payload = {
-        id: String(user._id),
-        sub: String(user._id),
-        cid: client.clientId,
-        sv: client.secretVersion,
-        jti,
+export function workosOauthTokens(session, user) {
+    if (!session?.access_token || !session?.refresh_token) {
+        throw new OAuthError("invalid_grant", "WorkOS did not return a token pair");
+    }
+    return {
+        token_type: "Bearer",
+        access_token: session.access_token,
+        refresh_token: session.refresh_token,
+        expires_in: workosExpiresIn(session.access_token),
         scope: scopeString(user),
-        token_use: tokenUse(client.grantMode),
     };
-    const token = jwt.sign(payload, ACCESS_SECRET, {
-        expiresIn,
-        issuer: OAUTH_ISSUER,
-        audience: OAUTH_AUDIENCE,
-    });
-    const decoded = jwt.decode(token);
-    return { token, jti, exp: decoded?.exp, expiresIn };
 }
 
-export function signSsoToken(user) {
-    return jwt.sign(
-        { id: String(user._id), token_use: "sso" },
-        ACCESS_SECRET,
-        { expiresIn: SSO_TTL, issuer: OAUTH_ISSUER, audience: OAUTH_AUDIENCE }
+async function saveWorkosCodeTokens(codeHash, session) {
+    await OAuthAuthorizationCode.collection.updateOne(
+        { codeHash },
+        { $set: { workosAccessToken: session.access_token, workosRefreshToken: session.refresh_token } },
     );
 }
 
-export function readSsoUserId(token) {
+async function takeWorkosCodeTokens(codeHash) {
+    const doc = await OAuthAuthorizationCode.collection.findOne({ codeHash });
+    await OAuthAuthorizationCode.collection.updateOne(
+        { codeHash },
+        { $unset: { workosAccessToken: "", workosRefreshToken: "" } },
+    );
+    return {
+        access_token: doc?.workosAccessToken || null,
+        refresh_token: doc?.workosRefreshToken || null,
+    };
+}
+
+export async function readSsoSession(token) {
     if (!token) return null;
+    const { workosConfigured, workosAuthenticateRefresh, workosResolveMongoUserId } = await import("@avakado.ai/persistence");
+    if (!workosConfigured()) return null;
     try {
-        const decoded = jwt.verify(token, ACCESS_SECRET, { issuer: OAUTH_ISSUER, audience: OAUTH_AUDIENCE });
-        if (decoded?.token_use !== "sso" || !decoded.id) return null;
-        return decoded.id;
+        const session = await workosAuthenticateRefresh(token);
+        if (!session?.access_token) return null;
+        const payload = jwt.decode(session.access_token);
+        let mongoId = await workosResolveMongoUserId(payload);
+        if (!mongoId && session.user?.external_id) mongoId = session.user.external_id;
+        const user = mongoId
+            ? await User.findById(mongoId).select("-password")
+            : (session.user?.email ? await User.findOne({ email: session.user.email }).select("-password") : null);
+        if (!user) return null;
+        return { user, session };
     } catch {
         return null;
     }
 }
 
-async function persistRefresh({ user, client, familyId }) {
-    const refreshToken = opaqueToken();
-    const family = familyId || crypto.randomUUID();
-    await OAuthRefreshToken.create({
-        tokenHash: sha256Hex(refreshToken),
-        clientId: client.clientId,
-        user: user._id,
-        familyId: family,
-        expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
-    });
-    return { refreshToken, familyId: family };
-}
-
-export async function issueTokenSet(user, client, { familyId, expiresIn } = {}) {
-    const access = signAccessToken(user, client, expiresIn);
-    const result = {
-        token_type: "Bearer",
-        access_token: access.token,
-        expires_in: client.grantMode === "permanent" ? 3650 * 24 * 60 * 60 : ACCESS_TTL_SECONDS,
-        scope: scopeString(user),
-    };
-    if (client.grantMode === "access_refresh") {
-        const refresh = await persistRefresh({ user, client, familyId });
-        result.refresh_token = refresh.refreshToken;
-        result.familyId = refresh.familyId;
-    }
-    return result;
-}
-
-export async function issueAuthorizationCode({ client, user, redirectUri, scope, codeChallenge, codeChallengeMethod }) {
+export async function issueAuthorizationCode({ client, user, redirectUri, scope, codeChallenge, codeChallengeMethod, workosSession }) {
     assertRedirectUri(client, redirectUri);
     if (client.isFirstParty && !codeChallenge) {
         throw new OAuthError("invalid_request", "PKCE code_challenge is required for this client");
     }
+    if (!workosSession?.access_token || !workosSession?.refresh_token) {
+        throw new OAuthError("invalid_grant", "WorkOS session is required");
+    }
     const code = opaqueToken();
+    const codeHash = sha256Hex(code);
     await OAuthAuthorizationCode.create({
-        codeHash: sha256Hex(code),
+        codeHash,
         clientId: client.clientId,
         user: user._id,
         redirectUri,
@@ -277,6 +257,7 @@ export async function issueAuthorizationCode({ client, user, redirectUri, scope,
         codeChallengeMethod: codeChallenge ? (codeChallengeMethod || "S256") : null,
         expiresAt: new Date(Date.now() + CODE_TTL_MS),
     });
+    await saveWorkosCodeTokens(codeHash, workosSession);
     return code;
 }
 
@@ -296,7 +277,11 @@ export async function consumeAuthorizationCode({ code, client, redirectUri, code
     await record.save();
     const user = await User.findById(record.user).select("-password");
     if (!user) throw new OAuthError("invalid_grant", "User no longer exists");
-    return { user, record };
+    const workosSession = await takeWorkosCodeTokens(record.codeHash);
+    if (!workosSession.access_token || !workosSession.refresh_token) {
+        throw new OAuthError("invalid_grant", "Authorization code is invalid");
+    }
+    return { user, record, workosSession };
 }
 
 export async function authenticateClient({ clientId, clientSecret, codeVerifier }) {
@@ -318,13 +303,13 @@ export async function exchangeAuthorizationCode(params) {
         clientSecret: params.clientSecret || params.client_secret,
         codeVerifier: params.codeVerifier || params.code_verifier,
     });
-    const { user } = await consumeAuthorizationCode({
+    const { user, workosSession } = await consumeAuthorizationCode({
         code: params.code,
         client,
         redirectUri: params.redirect_uri,
         codeVerifier: params.code_verifier,
     });
-    return issueTokenSet(user, client);
+    return workosOauthTokens(workosSession, user);
 }
 
 export async function revokeRefreshFamily({ familyId, userId, clientId }) {
@@ -339,33 +324,26 @@ export async function revokeRefreshFamily({ familyId, userId, clientId }) {
 
 export async function rotateRefreshToken({ refreshToken, clientId, clientSecret }) {
     if (!refreshToken) throw new OAuthError("invalid_request", "refresh_token is required");
-    const hash = sha256Hex(refreshToken);
-    const stored = await OAuthRefreshToken.findOne({ tokenHash: hash });
-    if (!stored) throw new OAuthError("invalid_grant", "Invalid refresh token");
-
-    const client = await authenticateClient({ clientId: clientId || stored.clientId, clientSecret });
-    if (stored.clientId !== client.clientId) throw new OAuthError("invalid_grant", "Refresh token does not belong to this client");
-    if (client.grantMode !== "access_refresh") {
-        throw new OAuthError("unauthorized_client", "This client does not use refresh tokens");
+    if (clientId) await authenticateClient({ clientId, clientSecret });
+    const { workosConfigured, workosAuthenticateRefresh, workosResolveMongoUserId } = await import("@avakado.ai/persistence");
+    if (!workosConfigured()) throw new OAuthError("temporarily_unavailable", "WorkOS is not configured", 503);
+    let session;
+    try {
+        session = await workosAuthenticateRefresh(refreshToken);
+    } catch (error) {
+        throw new OAuthError("invalid_grant", error.message || "Invalid refresh token");
     }
-
-    if (stored.revokedAt || stored.usedAt) {
-        await revokeRefreshFamily({ familyId: stored.familyId });
-        throw new OAuthError("invalid_grant", "Refresh token reuse detected");
-    }
-    if (stored.expiresAt.getTime() < Date.now()) {
-        stored.revokedAt = new Date();
-        await stored.save();
-        throw new OAuthError("invalid_grant", "Refresh token expired");
-    }
-
-    stored.usedAt = new Date();
-    stored.revokedAt = new Date();
-    await stored.save();
-
-    const user = await User.findById(stored.user).select("-password");
+    const payload = jwt.decode(session?.access_token);
+    let mongoId = await workosResolveMongoUserId(payload);
+    if (!mongoId && session?.user?.external_id) mongoId = session.user.external_id;
+    const user = mongoId
+        ? await User.findById(mongoId).select("-password")
+        : (session?.user?.email ? await User.findOne({ email: session.user.email }).select("-password") : null);
     if (!user) throw new OAuthError("invalid_grant", "User no longer exists");
-    return issueTokenSet(user, client, { familyId: stored.familyId });
+    return workosOauthTokens({
+        access_token: session.access_token,
+        refresh_token: session.refresh_token || refreshToken,
+    }, user);
 }
 
 export async function revokeAccessJti(jti, exp) {
@@ -382,132 +360,121 @@ export async function isJtiRevoked(jti) {
 
 export async function revokeToken({ token, tokenTypeHint, clientId, clientSecret }) {
     if (!token) return;
-    if (tokenTypeHint !== "access_token") {
-        const stored = await OAuthRefreshToken.findOne({ tokenHash: sha256Hex(token) });
-        if (stored) {
-            if (clientId && stored.clientId !== clientId) return;
-            await revokeRefreshFamily({ familyId: stored.familyId });
+    if (clientId) {
+        try {
+            await authenticateClient({ clientId, clientSecret });
+        } catch {
             return;
         }
     }
+    const { workosLooksLikeAccessToken, workosVerifyAccessToken, workosRevokeSession, workosAuthenticateRefresh } = await import("@avakado.ai/persistence");
     try {
-        const decoded = jwt.verify(token, ACCESS_SECRET, { ignoreExpiration: true });
-        if (clientId && decoded.cid && decoded.cid !== clientId) return;
-        await revokeAccessJti(decoded.jti, decoded.exp);
-        if (decoded.id) await revokeRefreshFamily({ userId: decoded.id, ...(decoded.cid ? { clientId: decoded.cid } : {}) });
+        if (workosLooksLikeAccessToken(token)) {
+            const verified = await workosVerifyAccessToken(token, { ignoreExpiration: true });
+            if (verified.payload?.sid) await workosRevokeSession(verified.payload.sid);
+            return;
+        }
+        if (tokenTypeHint !== "access_token") {
+            const session = await workosAuthenticateRefresh(token);
+            const payload = jwt.decode(session?.access_token);
+            if (payload?.sid) await workosRevokeSession(payload.sid);
+        }
     } catch {
         // RFC 7009: invalid tokens still 200
     }
 }
 
-/** A signature-valid access JWT whose exp has passed. Null for any other failure. */
-export async function decodeExpiredAccessJwt(accessToken) {
-    if (!accessToken) return null;
-    let decoded;
-    try {
-        decoded = jwt.verify(accessToken, ACCESS_SECRET, { ignoreExpiration: true });
-    } catch {
-        return null;
+async function workosDecodedAccess(accessToken, { ignoreExpiration = false } = {}) {
+    const {
+        workosTokensConfigured,
+        workosLooksLikeAccessToken,
+        workosVerifyAccessToken,
+        workosResolveMongoUserId,
+        workosResolveMongoEmail,
+    } = await import("@avakado.ai/persistence");
+    if (!workosTokensConfigured() || !workosLooksLikeAccessToken(accessToken)) return null;
+    const verified = await workosVerifyAccessToken(accessToken, { ignoreExpiration });
+    if (!verified.payload?.sub) {
+        return { success: false, expired: verified.expired, message: verified.message, decoded: null };
     }
-    if (!decoded?.id || !decoded.cid || !decoded.jti || decoded.token_use === "sso") return null;
-    if (!decoded.exp || decoded.exp * 1000 > Date.now()) return null;
-    if (decoded.jti && await isJtiRevoked(decoded.jti)) return null;
-    if (decoded.sv != null) {
-        const client = await OAuthClient.findOne({ clientId: decoded.cid });
-        if (!client || client.revokedAt) return null;
-        if (Number(decoded.sv) !== Number(client.secretVersion)) return null;
+    if (!verified.success && !(ignoreExpiration && verified.expired)) {
+        return { success: false, expired: verified.expired, message: verified.message, decoded: null };
     }
-    return decoded;
+    let mongoId = await workosResolveMongoUserId(verified.payload);
+    if (!mongoId) {
+        const email = await workosResolveMongoEmail(verified.payload);
+        const user = email ? await User.findOne({ email }).select("_id") : null;
+        mongoId = user?._id ? String(user._id) : null;
+    }
+    if (!mongoId) {
+        return { success: false, expired: verified.expired, message: "Invalid decoded token payload", decoded: null };
+    }
+    return {
+        success: verified.success || ignoreExpiration,
+        expired: verified.expired,
+        message: verified.message,
+        decoded: {
+            id: String(mongoId),
+            sub: verified.payload.sub,
+            sid: verified.payload.sid || null,
+            jti: verified.payload.sid || verified.payload.sub,
+            exp: verified.payload.exp,
+            token_use: "workos",
+        },
+    };
 }
 
-/**
- * Issue a new 1-hour access token for a first-party browser session.
- * The refresh cookie is left unchanged.
- */
-export async function issueAccessFromRefreshCookie({ refreshToken, userId, clientId }) {
-    if (!refreshToken || !userId || !clientId) return null;
-    const stored = await OAuthRefreshToken.findOne({ tokenHash: sha256Hex(refreshToken) });
-    if (!stored || stored.revokedAt || stored.usedAt) return null;
-    if (stored.expiresAt.getTime() < Date.now()) return null;
-    if (String(stored.user) !== String(userId)) return null;
-    if (stored.clientId !== clientId) return null;
-    const client = await findActiveClient(stored.clientId);
-    if (!client?.isFirstParty || client.grantMode !== "access_refresh") return null;
-    const user = await User.findById(stored.user).select("-password");
-    if (!user) return null;
-    const access = signAccessToken(user, client);
-    return { accessToken: access.token, expiresIn: ACCESS_TTL_SECONDS, decoded: { id: String(user._id) } };
+/** A signature-valid access token whose exp has passed. Null for any other failure. */
+export async function decodeExpiredAccessJwt(accessToken) {
+    if (!accessToken) return null;
+    const workos = await workosDecodedAccess(accessToken, { ignoreExpiration: true });
+    if (!workos?.decoded?.id || !workos.expired) return null;
+    return workos.decoded;
 }
 
 export async function verifyAccessJwt(accessToken) {
     if (!accessToken) return { success: false, message: "No access token provided", data: { decoded: null } };
-    try {
-        const decoded = jwt.verify(accessToken, ACCESS_SECRET);
-        if (!decoded || !decoded.id) return { success: false, message: "Invalid access token payload", data: { decoded: null } };
-        if (decoded.token_use === "sso") {
-            return { success: false, message: "SSO token cannot be used as an access token", data: { decoded: null } };
-        }
-        const [revoked, client] = await Promise.all([
-            decoded.jti ? isJtiRevoked(decoded.jti) : false,
-            decoded.cid && decoded.sv != null ? findActiveClient(decoded.cid) : null,
-        ]);
-        if (revoked) {
-            return { success: false, message: "Access token revoked", data: { decoded: null } };
-        }
-        if (decoded.cid && decoded.sv != null) {
-            if (!client) {
-                return { success: false, message: "OAuth client revoked", data: { decoded: null } };
-            }
-            if (Number(decoded.sv) !== Number(client.secretVersion)) {
-                return { success: false, message: "OAuth client secret rotated", data: { decoded: null } };
-            }
-        }
-        return { success: true, message: "Valid Access Token", data: { decoded } };
-    } catch (error) {
-        const message = error.name === "JsonWebTokenError" ? "Invalid access token" : error.name === "TokenExpiredError" ? "jwt expired" : error.message;
-        return { success: false, message, data: { decoded: null } };
+    const workos = await workosDecodedAccess(accessToken);
+    if (!workos?.success || !workos.decoded?.id) {
+        return { success: false, message: workos?.message || "Invalid access token", data: { decoded: null } };
     }
+    return { success: true, message: "Valid Access Token", data: { decoded: workos.decoded } };
 }
 
 export async function authenticatePassword(email, password) {
     const user = await User.findOne({ email });
     if (!user || !user._id) throw new GraphQLError("Invalid email", { extensions: { code: "UNAUTHENTICATED" } });
     const { workosConfigured, workosAuthenticatePassword } = await import("@avakado.ai/persistence");
-    if (workosConfigured()) {
-        try {
-            const workosResult = await workosAuthenticatePassword(email, password);
-            console.log("[auth] login source=workos", {
-                userId: String(user._id),
-                workosUserId: workosResult?.user?.id || null,
-            });
-        } catch (error) {
-            console.warn("[auth] WorkOS password auth failed, trying Mongo", {
-                userId: String(user._id),
-                reason: error.message,
-            });
-            if (!user.password || !bcrypt.compareSync(password, user.password)) {
-                console.warn("[auth] login failed source=mongo-fallback", { userId: String(user._id) });
-                throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
-            }
-            console.log("[auth] login source=mongo-fallback", { userId: String(user._id) });
-        }
-    } else if (!bcrypt.compareSync(password, user.password)) {
-        throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
-    } else {
-        console.log("[auth] login source=mongo", { userId: String(user._id) });
+    if (!workosConfigured()) {
+        throw new GraphQLError("Authentication is unavailable", { extensions: { code: "UNAUTHENTICATED" } });
     }
-    if (!user.isVerified) throw new GraphQLError("Email not verified", { extensions: { code: "UNAUTHENTICATED" } });
+    let workosSession = null;
+    try {
+        workosSession = await workosAuthenticatePassword(email, password);
+        console.log("[auth] login source=workos", {
+            userId: String(user._id),
+            workosUserId: workosSession?.user?.id || null,
+        });
+    } catch (error) {
+        const reason = error.message || "WorkOS authentication failed";
+        console.warn("[auth] WorkOS password auth failed", {
+            userId: String(user._id),
+            reason,
+        });
+        if (/verif/i.test(reason)) {
+            throw new GraphQLError("Email not verified", { extensions: { code: "UNAUTHENTICATED" } });
+        }
+        throw new GraphQLError("Invalid password", { extensions: { code: "UNAUTHENTICATED" } });
+    }
+    if (workosSession?.user && workosSession.user.email_verified === false) {
+        throw new GraphQLError("Email not verified", { extensions: { code: "UNAUTHENTICATED" } });
+    }
     const safe = user.toObject();
     delete safe.password;
-    return { user, userResponse: safe };
+    return { user, userResponse: safe, workosSession };
 }
 
-export async function issueDashboardTokens(user) {
-    const client = await ensureDashboardClient();
-    return issueTokenSet(user, client);
-}
-
-export async function createUserOauthClient({ user, name, redirectUris, allowedOrigins, grantMode }) {
+export async function createUserOauthClient({ user, name, redirectUris, allowedOrigins }) {
     const existing = await OAuthClient.findOne({ createdBy: user._id });
     if (existing) {
         throw new GraphQLError("You already have an OAuth client. Rotate the secret instead.", { extensions: { code: "CLIENT_EXISTS" } });
@@ -525,7 +492,7 @@ export async function createUserOauthClient({ user, name, redirectUris, allowedO
         secretVersion: 1,
         redirectUris: redirectUris || [],
         allowedOrigins: allowedOrigins || [],
-        grantMode: grantMode || "access_refresh",
+        grantMode: "access_refresh",
         isFirstParty: false,
     });
     return { client, clientSecret: secret };
@@ -569,7 +536,7 @@ export async function publicClientView(client) {
         name: client.name,
         redirectUris: client.redirectUris || [],
         allowedOrigins: client.allowedOrigins || [],
-        grantMode: client.grantMode,
+        grantMode: "access_refresh",
         secretVersion: client.secretVersion,
         revokedAt: client.revokedAt,
         createdAt: client.createdAt,

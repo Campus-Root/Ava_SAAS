@@ -70,8 +70,6 @@ export const userTypeDefs = `#graphql
 
   enum OauthGrantMode {
     access_refresh
-    access_only
-    permanent
   }
 
   type OauthClient {
@@ -95,7 +93,7 @@ export const userTypeDefs = `#graphql
     name: String!
     redirectUris: [String!]!
     allowedOrigins: [String!]
-    grantMode: OauthGrantMode!
+    grantMode: OauthGrantMode
   }
 
   input UpdateOauthClientInput {

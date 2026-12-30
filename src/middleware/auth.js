@@ -2,7 +2,7 @@ import jwt from "jsonwebtoken";
 import { User } from "@avakado.ai/schemas";
 import AuthService from "../services/authService.js";
 import { readSession, rememberSession } from "../services/sessionCache.js";
-import { REFRESH_COOKIE_NAME, sendRenewedAccessToken } from "../utils/authCookies.js";
+import { REFRESH_COOKIE_NAME, sendRenewedAccessToken, setRefreshCookie } from "../utils/authCookies.js";
 
 export async function authenticateBearer(req, res, token) {
     const cached = await readSession(token);
@@ -26,6 +26,7 @@ export async function authenticateBearer(req, res, token) {
         const renewed = await AuthService.renewExpiredDashboardAccess(token, req.cookies?.[REFRESH_COOKIE_NAME]);
         if (renewed) {
             sendRenewedAccessToken(res, renewed);
+            if (renewed.refreshToken) setRefreshCookie(res, renewed.refreshToken, { maxAge: 30 * 24 * 60 * 60 * 1000 });
             const { data: user } = await AuthService.verifyDecodedToken({ id: renewed.decoded.id });
             return { user, accessToken: renewed.accessToken };
         }

@@ -1,8 +1,27 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { User } from '@avakado.ai/schemas';
 import { authenticateBearer } from '../middleware/auth.js';
 import { createAvakadoMcpServer } from './server.js';
 import { mcpCallContext } from './dispatch.js';
+
+function safeEqual(left, right) {
+    const a = Buffer.from(String(left || ''));
+    const b = Buffer.from(String(right || ''));
+    if (!a.length || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
+
+async function authenticateMcp(req, res, token) {
+    const userId = req.headers['x-ava-user-id'];
+    if (userId && process.env.WORKOS_API_KEY && safeEqual(token, process.env.WORKOS_API_KEY)) {
+        const user = await User.findById(userId).select('-password');
+        if (!user?._id) return { error: 'User not found' };
+        return { user, accessToken: token };
+    }
+    return authenticateBearer(req, res, token);
+}
 
 export const mcpRouter = Router();
 
@@ -16,7 +35,7 @@ async function handleMcp(req, res) {
     const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
     if (!token) return unauthorized(res, 'Access Token Missing');
 
-    const session = await authenticateBearer(req, res, token);
+    const session = await authenticateMcp(req, res, token);
     if (session.error) return unauthorized(res, session.error);
 
     const server = createAvakadoMcpServer();

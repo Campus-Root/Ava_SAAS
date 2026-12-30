@@ -13,8 +13,7 @@ import {
     revokeToken,
     verifyAccessJwt,
     authenticatePassword,
-    readSsoUserId,
-    signSsoToken,
+    readSsoSession,
     ensureDashboardClient,
     DASHBOARD_CLIENT_ID,
 } from "../services/oauthService.js";
@@ -100,7 +99,7 @@ function authorizePage({ error, client, query }) {
 </html>`;
 }
 
-async function completeAuthorize(req, res, user, query) {
+async function completeAuthorize(req, res, user, query, workosSession) {
     const client = await findActiveClient(query.client_id);
     if (!client) return res.status(400).send("Unknown client");
     try {
@@ -119,11 +118,15 @@ async function completeAuthorize(req, res, user, query) {
             scope: query.scope,
             codeChallenge: query.code_challenge,
             codeChallengeMethod: query.code_challenge_method,
+            workosSession,
         });
         const url = new URL(query.redirect_uri);
         url.searchParams.set("code", code);
         if (query.state) url.searchParams.set("state", query.state);
-        setSsoCookie(res, signSsoToken(user), { maxAge: 8 * 60 * 60 * 1000 });
+        if (workosSession?.refresh_token) {
+            setRefreshCookie(res, workosSession.refresh_token, { maxAge: 30 * 24 * 60 * 60 * 1000 });
+            setSsoCookie(res, workosSession.refresh_token, { maxAge: 30 * 24 * 60 * 60 * 1000 });
+        }
         return res.redirect(url.toString());
     } catch (err) {
         if (err instanceof OAuthError) {
@@ -144,11 +147,8 @@ oauthRouter.get("/authorize", async (req, res) => {
         } catch (err) {
             return res.status(400).send(err.message);
         }
-        const ssoUserId = readSsoUserId(req.cookies?.[SSO_COOKIE_NAME]);
-        if (ssoUserId) {
-            const user = await User.findById(ssoUserId).select("-password");
-            if (user) return completeAuthorize(req, res, user, query);
-        }
+        const sso = await readSsoSession(req.cookies?.[SSO_COOKIE_NAME] || req.cookies?.[REFRESH_COOKIE_NAME]);
+        if (sso?.user && sso?.session) return completeAuthorize(req, res, sso.user, query, sso.session);
         res.type("html").send(authorizePage({ client, query }));
     } catch (error) {
         console.error("oauth authorize get", error);
@@ -162,8 +162,8 @@ oauthRouter.post("/authorize", async (req, res) => {
         const client = await findActiveClient(query.client_id);
         if (!client) return res.status(400).send("Unknown or revoked client");
         try {
-            const { user } = await authenticatePassword(query.email, query.password);
-            return completeAuthorize(req, res, user, query);
+            const { user, workosSession } = await authenticatePassword(query.email, query.password);
+            return completeAuthorize(req, res, user, query, workosSession);
         } catch (err) {
             return res.type("html").send(authorizePage({ error: err.message || "Invalid credentials", client, query }));
         }
@@ -212,8 +212,9 @@ oauthRouter.post("/token", async (req, res) => {
             });
         }
         if (grant === "refresh_token") {
+            const refreshToken = params.refresh_token || req.cookies?.[REFRESH_COOKIE_NAME];
             const tokens = await rotateRefreshToken({
-                refreshToken: params.refresh_token || req.cookies?.[REFRESH_COOKIE_NAME],
+                refreshToken,
                 clientId: params.client_id,
                 clientSecret: params.client_secret,
             });

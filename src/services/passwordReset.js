@@ -28,7 +28,8 @@ function defaultSendResetEmail(user, url) {
  */
 export async function requestPasswordReset(User, email, { sendEmail } = {}) {
     const user = await User.findOne({ email });
-    if (user?.isVerified) {
+    const { workosConfigured } = await import("@avakado.ai/persistence");
+    if (user && (workosConfigured() || user.isVerified)) {
         const token = crypto.randomBytes(7).toString('hex');
         user.emailToken = token;
         await user.save();
@@ -42,25 +43,27 @@ export async function resetPassword(User, { token, email, password }) {
     if (!token || !email || !password) {
         throw new GraphQLError('Missing required fields', { extensions: { code: 'MISSING_FIELDS' } });
     }
-    const previous = await User.findOneAndUpdate(
-        { emailToken: String(token), email: String(email) },
-        { $set: { password: await bcrypt.hash(password, 12) }, $unset: { emailToken: 1 } },
-        { new: false },
-    );
+    const { workosConfigured, workosSetPassword } = await import('@avakado.ai/persistence');
+    const workosOn = workosConfigured();
+    const previous = await User.findOne({ emailToken: String(token), email: String(email) });
     if (!previous) {
         throw new GraphQLError('Invalid or expired reset link', { extensions: { code: 'UNAUTHENTICATED' } });
     }
-    try {
-        const { workosConfigured, workosSetPassword } = await import('@avakado.ai/persistence');
-        if (workosConfigured()) {
-            await workosSetPassword({
-                email: previous.email,
-                externalId: previous._id ? String(previous._id) : undefined,
-                password,
-            });
+    if (workosOn) {
+        const updated = await workosSetPassword({
+            email: previous.email,
+            externalId: previous._id ? String(previous._id) : undefined,
+            password,
+        });
+        if (!updated?.id) {
+            throw new GraphQLError('Password reset failed', { extensions: { code: 'UNAUTHENTICATED' } });
         }
-    } catch (error) {
-        console.error('[workos] password reset sync failed', error.message);
     }
+    await User.updateOne(
+        { _id: previous._id },
+        workosOn
+            ? { $unset: { emailToken: 1, password: 1 } }
+            : { $set: { password: await bcrypt.hash(password, 12) }, $unset: { emailToken: 1 } },
+    );
     return { success: true, message: 'Password updated. You can log in.' };
 }

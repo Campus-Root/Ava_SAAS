@@ -2,7 +2,6 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import 'dotenv/config'
 import { User } from '@avakado.ai/schemas';
-const { ACCESS_SECRET } = process.env
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { GraphQLError } from 'graphql';
@@ -13,23 +12,12 @@ import { clearRefreshCookie, clearSsoCookie } from "../utils/authCookies.js";
 import { requestPasswordReset as issuePasswordReset, resetPassword as consumePasswordReset } from "./passwordReset.js";
 import {
     authenticatePassword,
-    issueDashboardTokens,
     verifyAccessJwt,
     decodeExpiredAccessJwt,
-    issueAccessFromRefreshCookie,
-    revokeAccessJti,
     revokeRefreshFamily,
-    findActiveClient,
-    clientIdFromUserId,
-    issueTokenSet,
-    ensureDashboardClient,
 } from "./oauthService.js";
 
 class AuthService {
-    generateTokens(userId, expiresIn = '1h') {
-        const newAccessToken = jwt.sign({ id: userId }, ACCESS_SECRET, { expiresIn });
-        return { newAccessToken };
-    }
     async verifyAccessToken(accessToken) {
         return verifyAccessJwt(accessToken);
     }
@@ -44,12 +32,23 @@ class AuthService {
     /** New access token when the bearer is expired and the dashboard refresh cookie is still valid. The presented token is then revoked. */
     async renewExpiredDashboardAccess(accessToken, refreshToken) {
         const decoded = await decodeExpiredAccessJwt(accessToken);
-        if (!decoded?.jti) return null;
-        const renewed = await issueAccessFromRefreshCookie({ refreshToken, userId: decoded.id, clientId: decoded.cid });
-        if (!renewed) return null;
-        const blockUntil = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
-        await revokeAccessJti(decoded.jti, blockUntil);
-        return renewed;
+        if (!decoded?.id) return null;
+        const { workosAuthenticateRefresh } = await import("@avakado.ai/persistence");
+        try {
+            const refreshed = await workosAuthenticateRefresh(refreshToken);
+            if (!refreshed?.access_token) return null;
+            const payload = jwt.decode(refreshed.access_token);
+            const expiresIn = payload?.exp ? Math.max(1, payload.exp - Math.floor(Date.now() / 1000)) : 300;
+            return {
+                accessToken: refreshed.access_token,
+                refreshToken: refreshed.refresh_token || refreshToken,
+                expiresIn,
+                decoded: { id: decoded.id },
+            };
+        } catch (error) {
+            console.warn("[auth] WorkOS refresh failed", error.message);
+            return null;
+        }
     }
     async verifyDecodedToken(decoded) {
         if (!decoded || !decoded.id) throw new GraphQLError('Invalid decoded token payload', { extensions: { code: 'UNAUTHENTICATED' } });
@@ -58,10 +57,14 @@ class AuthService {
         return { success: true, message: "Valid Decoded Token", data: user };
     }
     async login(email, password, ipAddress, userAgent) {
-        const { user, userResponse } = await authenticatePassword(email, password);
-        const tokens = await issueDashboardTokens(user);
-        await Log.create({ user: user._id, business: user.business, level: 'info', event: 'login', category: 'AUTHENTICATION', status: 'SUCCESS', message: 'Login successful', service: 'auth', meta: { ipAddress, userAgent } });
-        return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresIn: tokens.expires_in, user: userResponse };
+        const { user, userResponse, workosSession } = await authenticatePassword(email, password);
+        if (!workosSession?.access_token || !workosSession?.refresh_token) {
+            throw new GraphQLError("Authentication is unavailable", { extensions: { code: "UNAUTHENTICATED" } });
+        }
+        const payload = jwt.decode(workosSession.access_token);
+        const expiresIn = payload?.exp ? Math.max(1, payload.exp - Math.floor(Date.now() / 1000)) : 300;
+        await Log.create({ user: user._id, business: user.business, level: 'info', event: 'login', category: 'AUTHENTICATION', status: 'SUCCESS', message: 'Login successful', service: 'auth', meta: { ipAddress, userAgent, source: 'workos' } });
+        return { accessToken: workosSession.access_token, refreshToken: workosSession.refresh_token, expiresIn, user: userResponse };
     }
 
     async register(user, ipAddress, userAgent) {
@@ -119,10 +122,13 @@ class AuthService {
         try {
             const { syncTenant } = await import("./controlPlane.js");
             const business = await Business.findById(userDoc.business);
-            await syncTenant({
+            const synced = await syncTenant({
                 business,
                 user: { ...userDoc.toObject(), passwordPlain: password, isVerified: false },
             });
+            if (synced?.workosUserId) {
+                await User.updateOne({ _id: userDoc._id }, { $unset: { password: "" } });
+            }
         } catch (error) {
             console.error("[control-plane] registration dual-write failed", error.message);
         }
@@ -144,19 +150,30 @@ class AuthService {
         });
     }
 
-    async issueAccessForUser(user, expiresIn) {
-        const own = await findActiveClient(clientIdFromUserId(user._id));
-        if (own) return issueTokenSet(user, own, { expiresIn });
-        const dashboard = await ensureDashboardClient();
-        return issueTokenSet(user, {
-            clientId: dashboard.clientId,
-            secretVersion: dashboard.secretVersion,
-            grantMode: "access_only",
-        }, { expiresIn });
+    async issueAccessForUser(user, refreshToken) {
+        const { workosAuthenticateRefresh } = await import("@avakado.ai/persistence");
+        const refreshed = await workosAuthenticateRefresh(refreshToken);
+        if (!refreshed?.access_token) {
+            throw new GraphQLError("Authentication required", { extensions: { code: "UNAUTHENTICATED" } });
+        }
+        return {
+            access_token: refreshed.access_token,
+            refresh_token: refreshed.refresh_token || refreshToken,
+        };
     }
 
     async logout(res, user) {
-        if (user?._id) await revokeRefreshFamily({ userId: user._id });
+        if (user?._id) {
+            await revokeRefreshFamily({ userId: user._id });
+            try {
+                const { workosConfigured, workosRevokeUserSessions } = await import("@avakado.ai/persistence");
+                if (workosConfigured()) {
+                    await workosRevokeUserSessions({ externalId: String(user._id), email: user.email });
+                }
+            } catch (error) {
+                console.warn("[auth] WorkOS session revoke failed", error.message);
+            }
+        }
         clearRefreshCookie(res);
         clearSsoCookie(res);
         return true;
@@ -167,7 +184,17 @@ class AuthService {
     async resetPassword({ token, email, password }) {
         const result = await consumePasswordReset(User, { token, email, password });
         const user = await User.findOne({ email });
-        if (user) await revokeRefreshFamily({ userId: user._id });
+        if (user) {
+            await revokeRefreshFamily({ userId: user._id });
+            try {
+                const { workosConfigured, workosRevokeUserSessions } = await import("@avakado.ai/persistence");
+                if (workosConfigured()) {
+                    await workosRevokeUserSessions({ externalId: String(user._id), email: user.email });
+                }
+            } catch (error) {
+                console.warn("[auth] WorkOS session revoke failed", error.message);
+            }
+        }
         return result;
     }
     verifyEmail(user) { }
